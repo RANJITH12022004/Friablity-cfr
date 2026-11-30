@@ -1,3 +1,4 @@
+/* _retryExportAfterVerifyFailedMarker */
 // Friability Tester - navigation + API
 document.addEventListener('wheel', function (e) { if (e.ctrlKey) e.preventDefault(); }, { passive: false });
 document.addEventListener('keydown', function (e) {
@@ -148,8 +149,19 @@ function resolveRecipeTimeSeconds(recipe) {
 
 function displayRoleLabel(role) {
     var r = String(role || '').trim();
-    if (String(r).toLowerCase() === 'supervisor') return 'Reviewer';
-    return r || '--';
+    if (!r) return '--';
+    var key = r.toLowerCase();
+    if (key === 'supervisor' || key === 'reviewer') return 'Reviewer';
+    if (key === 'admin') return 'Admin';
+    if (key === 'qa') return 'QA';
+    if (key === 'factory') return 'Factory';
+    if (key === 'user') return 'User';
+    if (key === 'operator') return 'Operator';
+    // Normalize ALL-CAPS custom profile-power names (e.g. ADMIN → Admin, REV → Rev)
+    if (r === r.toUpperCase() && /[A-Z]/.test(r) && r.length > 1) {
+        return r.charAt(0).toUpperCase() + r.slice(1).toLowerCase();
+    }
+    return r;
 }
 
 /** Approved-by line may contain "(supervisor)" from stored reports — show as Reviewer. */
@@ -1023,11 +1035,74 @@ function isCurrentUserReportOperator(preview) {
     return !!(op && cur && op === cur);
 }
 
+var REPORT_APPROVAL_DEFER_SS_KEY = 'kioskReportApprovalDeferredIds';
+
+function loadDeferredReportApprovalIds() {
+    try {
+        var raw = sessionStorage.getItem(REPORT_APPROVAL_DEFER_SS_KEY);
+        if (!raw) return [];
+        var arr = JSON.parse(raw);
+        if (!Array.isArray(arr)) return [];
+        return arr.map(function (id) { return String(id); });
+    } catch (e) {
+        return [];
+    }
+}
+
+function saveDeferredReportApprovalIds(ids) {
+    try {
+        sessionStorage.setItem(REPORT_APPROVAL_DEFER_SS_KEY, JSON.stringify(ids || []));
+    } catch (e) { /* ignore */ }
+}
+
+function isReportApprovalDeferred(reportId, preview) {
+    var p = preview || window._lastReportPreview || {};
+    if (p && (p.approvalDeferred === true || p.approvalDeferred === 1 || String(p.approvalDeferred || '').toLowerCase() === 'true')) {
+        return true;
+    }
+    if (reportId == null) return false;
+    return loadDeferredReportApprovalIds().indexOf(String(reportId)) >= 0;
+}
+
+function markReportApprovalDeferred(reportId) {
+    if (reportId == null) return;
+    var sid = String(reportId);
+    var ids = loadDeferredReportApprovalIds();
+    if (ids.indexOf(sid) < 0) ids.push(sid);
+    saveDeferredReportApprovalIds(ids);
+}
+
+function clearReportApprovalDeferred(reportId) {
+    if (reportId == null) return;
+    var sid = String(reportId);
+    saveDeferredReportApprovalIds(loadDeferredReportApprovalIds().filter(function (id) {
+        return id !== sid;
+    }));
+}
+
+function clearAllDeferredReportApprovals() {
+    try {
+        sessionStorage.removeItem(REPORT_APPROVAL_DEFER_SS_KEY);
+    } catch (e) { /* ignore */ }
+}
+
+function hasActiveReportApprovalGate() {
+    return !!(window._reportApprovalGate && window._reportApprovalGate.reportId != null);
+}
+
 function isReportPreviewNavigationLocked(preview) {
+    // Hard lock only while a post-test approval gate is active (setGate after save).
+    // Opening a pending report from Unapproved Reports must not trap the next user.
+    if (!hasActiveReportApprovalGate()) return false;
     var p = preview || window._lastReportPreview || {};
     var reportTypeNorm = String(p.type || 'test').trim().toLowerCase();
     if (reportTypeNorm !== 'test' && reportTypeNorm !== 'validation') return false;
-    return isReportPendingApproval(p);
+    if (!isReportPendingApproval(p)) return false;
+    var rid = currentReportId != null ? currentReportId : (p.id != null ? p.id : null);
+    var gateId = window._reportApprovalGate && window._reportApprovalGate.reportId;
+    if (rid != null && gateId != null && Number(rid) !== Number(gateId)) return false;
+    if (isReportApprovalDeferred(rid, p)) return false;
+    return true;
 }
 
 /** @deprecated Use isReportPreviewNavigationLocked for navigation; kept for compatibility. */
@@ -1035,15 +1110,11 @@ function isReportPreviewLockedForCurrentUser(preview) {
     return isReportPreviewNavigationLocked(preview);
 }
 
-function hasActiveReportApprovalGate() {
-    return !!(window._reportApprovalGate && window._reportApprovalGate.reportId != null);
-}
-
 function guardReportPreviewNavigation(targetPage) {
     if (!isReportPreviewNavigationLocked(window._lastReportPreview)) return false;
     if (targetPage === 'report-preview') return false;
     showAppModal(
-        'This report is awaiting approval. Complete Pass/Fail and sign on this screen, or power off will save the test as Completed (power interruption), approved by System with Fail. Operator aborts stay Aborted.',
+        'This report is awaiting approval. Complete Pass/Fail and sign on this screen, or tap Approve later to leave it in Unapproved Reports for later approval.',
         'Report'
     );
     var active = document.querySelector('.page.active');
@@ -1078,6 +1149,10 @@ function setReportApprovalGateFromPreview(preview, reportId) {
         clearReportApprovalGate();
         return;
     }
+    if (isReportApprovalDeferred(reportId, preview)) {
+        clearReportApprovalGate();
+        return;
+    }
     var reportTypeNorm = String((preview || {}).type || 'test').trim().toLowerCase();
     if (reportTypeNorm === 'test' || reportTypeNorm === 'validation') {
         setReportApprovalGate(reportId, getReportOperatedByUsername(preview));
@@ -1101,6 +1176,7 @@ function unlockReportPreviewAfterServerStatus(preview, reportId, options) {
     try {
         populateReportPreview(preview);
     } catch (e) {}
+    clearReportApprovalDeferred(reportId);
     clearReportApprovalGate();
     applyReportPreviewLockUi(preview);
     if (typeof _trClearTestRunCheckpoint === 'function') _trClearTestRunCheckpoint();
@@ -1115,7 +1191,7 @@ function unlockReportPreviewAfterServerStatus(preview, reportId, options) {
     } else if (options.showModal !== false) {
         var closedMsg = isPowerInterruptionAbortPreview(preview)
             ? 'This report was closed after a power interruption and can no longer be approved. You may leave this screen.'
-            : 'This report was closed as Aborted and can no longer be approved. You may leave this screen.';
+            : 'This report was closed as Not Completed and can no longer be approved. You may leave this screen.';
         showAppModal(closedMsg, 'Report');
     }
     return true;
@@ -1138,7 +1214,7 @@ function isPowerInterruptionAbortPreview(preview) {
 
 function refreshReportPreviewApprovalState(reportId) {
     if (reportId == null) return Promise.resolve(null);
-    return apiRequest(API_BASE + '/api/reports/' + reportId + '/preview').then(function (data) {
+    return apiRequest(API_BASE + '/api/reports/' + reportId + '/preview?silent=1').then(function (data) {
         if (!data || !data.preview) return null;
         unlockReportPreviewAfterServerStatus(data.preview, reportId, { showModal: true });
         return data.preview;
@@ -1155,10 +1231,11 @@ function startReportApprovalPollIfLocked() {
             stopReportApprovalPoll();
             return;
         }
-        apiRequest(API_BASE + '/api/reports/' + rid + '/preview').then(function (data) {
+        apiRequest(API_BASE + '/api/reports/' + rid + '/preview?silent=1').then(function (data) {
             if (!data || !data.preview) return;
             var st = String(data.preview.reportApprovalStatus || '').trim().toLowerCase();
             if (st === 'approved' || st === 'aborted') {
+                clearReportApprovalDeferred(rid);
                 unlockReportPreviewAfterServerStatus(data.preview, rid, { showModal: true });
                 stopReportApprovalPoll();
             }
@@ -1179,6 +1256,39 @@ function clearReportApproveVerifyError() {
     setReportApproveBiometricRetryVisible(false);
 }
 
+function _tolerancePassFailSuggestionFromRow(row) {
+    if (!row || typeof row !== 'object') return null;
+    var raw = row.tolerancePassFail != null ? row.tolerancePassFail : row.resultText;
+    var t = String(raw == null ? '' : raw).trim().toLowerCase();
+    if (t === 'pass' || t === 'passed') return 'PASS';
+    if (t === 'fail' || t === 'failed') return 'FAIL';
+    return null;
+}
+
+function applyTolerancePassFailDefaults(preview) {
+    var p = preview || window._lastReportPreview || {};
+    var td = p.testData || {};
+    var results = td.stepResults || [];
+    var reportType = String(p.type || '').trim().toLowerCase();
+    var useDual = reportType !== 'validation' && reportType !== 'calibration' && getReportDrumCount(p) === 2;
+    if (useDual) {
+        var p1 = _tolerancePassFailSuggestionFromRow(results[0]);
+        var p2 = _tolerancePassFailSuggestionFromRow(results[1]);
+        if (p1) {
+            var d1 = document.querySelector('input[name="report-approve-drum1-pass-fail"][value="' + p1 + '"]');
+            if (d1) d1.checked = true;
+        }
+        if (p2) {
+            var d2 = document.querySelector('input[name="report-approve-drum2-pass-fail"][value="' + p2 + '"]');
+            if (d2) d2.checked = true;
+        }
+        return;
+    }
+    var pf = _tolerancePassFailSuggestionFromRow(results[0]) || 'PASS';
+    var passRadio = document.querySelector('input[name="report-approve-pass-fail"][value="' + pf + '"]');
+    if (passRadio) passRadio.checked = true;
+}
+
 function resetReportApproveForm() {
     var ta = document.getElementById('report-approve-remarks-input');
     if (ta) ta.value = '';
@@ -1188,6 +1298,9 @@ function resetReportApproveForm() {
     if (passEl) passEl.value = '';
     var passRadio = document.querySelector('input[name="report-approve-pass-fail"][value="PASS"]');
     if (passRadio) passRadio.checked = true;
+    if (typeof applyTolerancePassFailDefaults === 'function') {
+        applyTolerancePassFailDefaults(window._lastReportPreview);
+    }
     clearReportApproveVerifyError();
 }
 
@@ -1263,6 +1376,10 @@ function updateReportApprovePanelForPreview(preview) {
             ? 'Validation report approval'
             : 'Test report approval';
     }
+    var bannerEl = document.getElementById('report-pending-lock-banner');
+    if (bannerEl) {
+        bannerEl.innerHTML = '<strong>Awaiting approval.</strong> Complete Pass/Fail and sign below, or tap <strong>Approve later</strong> to leave it under Unapproved Reports. Print and USB export stay disabled until approval.';
+    }
     apprPanel.style.display = pending ? 'block' : 'none';
     if (!pending) clearReportApproveVerifyError();
     setReportApprovePanelInteractionState(preview);
@@ -1274,6 +1391,41 @@ function updateReportApprovePanelForPreview(preview) {
     if (typeof updateReportApproveDrumPassFailUi === 'function') {
         updateReportApproveDrumPassFailUi(preview);
     }
+}
+
+function deferReportApprovalLater() {
+    var preview = window._lastReportPreview || {};
+    var rid = currentReportId != null ? currentReportId : preview.id;
+    if (rid == null || !isReportPendingApproval(preview)) return;
+    if (!isReportPreviewNavigationLocked(preview) && !hasActiveReportApprovalGate()) return;
+    markReportApprovalDeferred(rid);
+    clearReportApprovalGate();
+    stopReportApprovalPoll();
+    if (typeof logAuditEvent === 'function') {
+        logAuditEvent(
+            'Report approval deferred',
+            'User chose Approve later | report id ' + rid,
+            { entityType: 'report', entityId: rid }
+        );
+    }
+    preview.approvalDeferred = true;
+    window._lastReportPreview = preview;
+    applyReportPreviewLockUi(preview);
+    if (typeof _trClearTestRunCheckpoint === 'function') _trClearTestRunCheckpoint();
+    apiRequest(API_BASE + '/api/data/reports/' + rid + '/defer-approval', { method: 'POST', body: {} })
+        .then(function (data) {
+            if (data && data.preview) {
+                window._lastReportPreview = data.preview;
+            } else if (data && data.report) {
+                preview.approvalDeferred = true;
+                window._lastReportPreview = preview;
+            }
+        })
+        .catch(function () { /* local defer still applied */ });
+    currentReportFilter = 'unapproved';
+    if (typeof _auditActivePage !== 'undefined') _auditActivePage = 'reports';
+    _suppressTestRunNavGuardOnce = true;
+    goToPage('reports');
 }
 
 function scrollReportApprovePanelIntoView() {
@@ -1303,6 +1455,13 @@ function applyReportPreviewLockUi(preview) {
     if (app) app.classList.toggle('report-approval-locked', !!locked);
     var banner = document.getElementById('report-pending-lock-banner');
     if (banner) banner.style.display = locked ? 'block' : 'none';
+    var deferBtn = document.getElementById('btn-report-approve-later');
+    if (deferBtn) {
+        deferBtn.style.display = locked ? '' : 'none';
+        deferBtn.style.pointerEvents = locked ? 'auto' : '';
+        deferBtn.style.cursor = locked ? 'pointer' : '';
+        deferBtn.style.opacity = locked ? '1' : '';
+    }
     var closeBtn = document.querySelector('#report-preview-actions .btn-close');
     if (closeBtn) closeBtn.style.display = locked ? 'none' : '';
     var backBtn = document.getElementById('header-back-btn');
@@ -1332,6 +1491,7 @@ function applyReportPreviewLockUi(preview) {
         el.style.opacity = locked ? '0.45' : '';
     });
     document.querySelectorAll('#page-report-preview .btn-close, #page-report-preview .btn-secondary').forEach(function (el) {
+        if (el && el.id === 'btn-report-approve-later') return;
         el.style.pointerEvents = locked ? 'none' : '';
         el.style.opacity = locked ? '0.45' : '';
         if (locked) el.setAttribute('aria-disabled', 'true');
@@ -1348,7 +1508,7 @@ function reapplyReportPreviewLockIfNeeded() {
     }
     var rid = window._reportApprovalGate.reportId;
     if (rid == null) return;
-    apiRequest(API_BASE + '/api/reports/' + rid + '/preview').then(function (data) {
+    apiRequest(API_BASE + '/api/reports/' + rid + '/preview?silent=1').then(function (data) {
         if (!data || !data.preview) return;
         window._lastReportPreview = data.preview;
         currentReportId = rid;
@@ -1430,6 +1590,254 @@ function _approvalVerifyModalOptionsForRecipe() {
         usernameLabelText: 'Admin username',
         usernamePlaceholder: 'Enter admin username',
         emptyCredentialsMessage: 'Enter admin username and password.'
+    };
+}
+
+/** @type {{ lower: number|null, upper: number|null, plausibility: string }|null} */
+window._pendingFriabilityTolerance = null;
+var _friabilityToleranceReturnPage = 'create-recipe-step1';
+var _friabilityTolerancePlausibility = 'absolute';
+// After Set Tolerance Save, returning to create-recipe-step1 must NOT reload the
+// recipe from the server (that would overwrite the in-session percentage draft).
+var _preservePendingToleranceOnRecipePage = false;
+window._friabilityToleranceDirty = false;
+
+function _parseToleranceBound(raw) {
+    var s = String(raw == null ? '' : raw).trim();
+    if (!s) return null;
+    var n = parseFloat(s);
+    if (!isFinite(n)) return undefined;
+    return n;
+}
+
+function formatFriabilityToleranceStatus(tol) {
+    if (!tol || (tol.lower == null && tol.upper == null)) return 'Not set';
+    var pct = String(tol.plausibility || 'absolute').toLowerCase() === 'percentage';
+    if (pct) {
+        if (tol.lower != null && tol.upper != null) {
+            return 'Weight Loss ' + String(tol.lower) + '% / Weight Gain ' + String(tol.upper) + '%';
+        }
+        if (tol.upper != null) return 'Weight Gain ' + String(tol.upper) + '%';
+        return 'Weight Loss ' + String(tol.lower) + '%';
+    }
+    if (tol.lower != null && tol.upper != null) {
+        return 'Weight Loss ' + String(tol.lower) + ' GM / Weight Gain ' + String(tol.upper) + ' GM';
+    }
+    if (tol.upper != null) return 'Weight Gain ' + String(tol.upper) + ' GM';
+    return 'Weight Loss ' + String(tol.lower) + ' GM';
+}
+
+function updateFriabilityToleranceStatusUi() {
+    var text = formatFriabilityToleranceStatus(window._pendingFriabilityTolerance);
+    var a = document.getElementById('recipe-tolerance-status');
+    if (a) a.textContent = text;
+}
+
+function updateFriabilityToleranceBoundLabels() {
+    var pct = _friabilityTolerancePlausibility === 'percentage';
+    var unit = pct ? '(%)' : '(GM)';
+    var lo = document.getElementById('tol-lower-label');
+    var hi = document.getElementById('tol-upper-label');
+    if (lo) lo.textContent = 'Weight Loss ' + unit;
+    if (hi) hi.textContent = 'Weight Gain ' + unit;
+}
+
+function _readFriabilityPlausibilityFromUi() {
+    var pctBtn = document.getElementById('tol-plausibility-percentage');
+    var absBtn = document.getElementById('tol-plausibility-absolute');
+    if (pctBtn && pctBtn.classList.contains('active') && !(absBtn && absBtn.classList.contains('active'))) {
+        return 'percentage';
+    }
+    if (absBtn && absBtn.classList.contains('active') && !(pctBtn && pctBtn.classList.contains('active'))) {
+        return 'absolute';
+    }
+    // Both or neither marked active: prefer Percentage if it has active, else variable.
+    if (pctBtn && pctBtn.classList.contains('active')) return 'percentage';
+    if (_friabilityTolerancePlausibility === 'percentage') return 'percentage';
+    return 'absolute';
+}
+
+function selectFriabilityPlausibility(type) {
+    _friabilityTolerancePlausibility = (String(type || '').toLowerCase() === 'percentage') ? 'percentage' : 'absolute';
+    var absBtn = document.getElementById('tol-plausibility-absolute');
+    var pctBtn = document.getElementById('tol-plausibility-percentage');
+    if (absBtn) {
+        absBtn.classList.remove('active');
+        if (_friabilityTolerancePlausibility === 'absolute') absBtn.classList.add('active');
+    }
+    if (pctBtn) {
+        pctBtn.classList.remove('active');
+        if (_friabilityTolerancePlausibility === 'percentage') pctBtn.classList.add('active');
+    }
+    updateFriabilityToleranceBoundLabels();
+}
+window.selectFriabilityPlausibility = selectFriabilityPlausibility;
+
+function openFriabilityTolerancePage(returnPage) {
+    _friabilityToleranceReturnPage = returnPage || 'create-recipe-step1';
+    var tol = window._pendingFriabilityTolerance || { lower: null, upper: null, plausibility: 'absolute' };
+    var lowerEl = document.getElementById('tol-lower');
+    var upperEl = document.getElementById('tol-upper');
+    if (lowerEl) lowerEl.value = tol.lower != null ? String(tol.lower) : '';
+    if (upperEl) upperEl.value = tol.upper != null ? String(tol.upper) : '';
+    var mode = String(tol.plausibility || 'absolute').toLowerCase() === 'percentage' ? 'percentage' : 'absolute';
+    selectFriabilityPlausibility(mode);
+    var err = document.getElementById('friability-tolerance-error');
+    if (err) {
+        err.style.display = 'none';
+        err.textContent = '';
+    }
+    goToPage('friability-tolerance');
+}
+
+function cancelFriabilityTolerance() {
+    // Cancel: allow recipe page reload from server (discard unsaved tolerance UI edits).
+    _preservePendingToleranceOnRecipePage = false;
+    goToPage(_friabilityToleranceReturnPage || 'create-recipe-step1');
+}
+
+function saveFriabilityTolerance() {
+    var lowerRaw = document.getElementById('tol-lower');
+    var upperRaw = document.getElementById('tol-upper');
+    var lower = _parseToleranceBound(lowerRaw ? lowerRaw.value : '');
+    var upper = _parseToleranceBound(upperRaw ? upperRaw.value : '');
+    var err = document.getElementById('friability-tolerance-error');
+    function showErr(msg) {
+        if (!err) return;
+        err.textContent = msg;
+        err.style.display = 'block';
+    }
+    if (lower === undefined) {
+        showErr('Weight Loss must be a number.');
+        return;
+    }
+    if (upper === undefined) {
+        showErr('Weight Gain must be a number.');
+        return;
+    }
+    if (lower != null && upper != null && lower > upper) {
+        showErr('Weight Loss must be less than or equal to Weight Gain.');
+        return;
+    }
+    if (err) {
+        err.style.display = 'none';
+        err.textContent = '';
+    }
+    // Source of truth: active plausibility button (kiosk touch can desync the JS var).
+    var mode = (typeof _readFriabilityPlausibilityFromUi === 'function')
+        ? _readFriabilityPlausibilityFromUi()
+        : (_friabilityTolerancePlausibility === 'percentage' ? 'percentage' : 'absolute');
+    _friabilityTolerancePlausibility = mode;
+    var draft = {
+        lower: lower,
+        upper: upper,
+        plausibility: mode
+    };
+    // No e-sign: anyone creating a recipe can set tolerance directly.
+    if (draft.lower == null && draft.upper == null) {
+        window._pendingFriabilityTolerance = null;
+    } else {
+        window._pendingFriabilityTolerance = draft;
+    }
+    window._friabilityToleranceDirty = true;
+    updateFriabilityToleranceStatusUi();
+    // Prevent goToPage('create-recipe-step1') from calling loadRecipeForEdit(), which
+    // would fetch the old recipe and overwrite percentage with absolute from disk.
+    _preservePendingToleranceOnRecipePage = true;
+    goToPage(_friabilityToleranceReturnPage || 'create-recipe-step1');
+    if (typeof logAuditEvent === 'function') {
+        logAuditEvent(
+            'Friability tolerance set',
+            formatFriabilityToleranceStatus(window._pendingFriabilityTolerance),
+            { eventType: 'lifecycle' }
+        );
+    }
+}
+
+function getPendingFriabilityToleranceOrNull() {
+    var tol = window._pendingFriabilityTolerance;
+    if (!tol) return null;
+    if (tol.lower == null && tol.upper == null) return null;
+    return {
+        lower: tol.lower != null ? Number(tol.lower) : null,
+        upper: tol.upper != null ? Number(tol.upper) : null,
+        plausibility: String(tol.plausibility || 'absolute').toLowerCase() === 'percentage' ? 'percentage' : 'absolute'
+    };
+}
+
+function setPendingFriabilityToleranceFromRecipe(recipe) {
+    var tol = recipe && recipe.friabilityTolerance ? recipe.friabilityTolerance : null;
+    if (!tol || (tol.lower == null && tol.upper == null && !tol.plausibility)) {
+        window._pendingFriabilityTolerance = null;
+    } else {
+        window._pendingFriabilityTolerance = {
+            lower: tol.lower != null && tol.lower !== '' ? Number(tol.lower) : null,
+            upper: tol.upper != null && tol.upper !== '' ? Number(tol.upper) : null,
+            plausibility: String(tol.plausibility || 'absolute').toLowerCase() === 'percentage' ? 'percentage' : 'absolute'
+        };
+        if (!isFinite(window._pendingFriabilityTolerance.lower)) window._pendingFriabilityTolerance.lower = null;
+        if (!isFinite(window._pendingFriabilityTolerance.upper)) window._pendingFriabilityTolerance.upper = null;
+    }
+    updateFriabilityToleranceStatusUi();
+}
+
+function formatAcceptanceLimitDisplay(tol) {
+    if (!tol || (tol.lower == null && tol.upper == null)) return 'N/A';
+    var pct = String(tol.plausibility || '').toLowerCase() === 'percentage';
+    if (pct) {
+        function _pct(n) {
+            var v = Number(n);
+            return isFinite(v) ? v.toFixed(2) : String(n);
+        }
+        // Only set bounds appear in the criteria string.
+        if (tol.lower != null && tol.upper != null) {
+            return 'Loss ' + _pct(tol.lower) + '% / Gain ' + _pct(tol.upper) + '%';
+        }
+        if (tol.upper != null) return 'Weight Gain ' + _pct(tol.upper) + '%';
+        return 'Weight Loss ' + _pct(tol.lower) + '%';
+    }
+    if (tol.lower != null && tol.upper != null) {
+        return 'Loss ' + String(tol.lower) + 'GM / Gain ' + String(tol.upper) + 'GM';
+    }
+    if (tol.upper != null) return 'Weight Gain ' + String(tol.upper) + 'GM';
+    return 'Weight Loss ' + String(tol.lower) + 'GM';
+}
+
+function evaluateFriabilityTolerance(w1, w2, friabilityPercent, tol) {
+    // Blank bound → null: evaluate only the bound(s) that were set.
+    // lower only → NLT; upper only → NMT; both → in-range pass / out-of-range fail.
+    if (!tol || (tol.lower == null && tol.upper == null)) {
+        return { ok: null, resultText: '__', acceptanceLimitDisplay: 'N/A' };
+    }
+    var display = formatAcceptanceLimitDisplay(tol);
+    var pct = String(tol.plausibility || '').toLowerCase() === 'percentage';
+    var lower = tol.lower != null && tol.lower !== '' ? Number(tol.lower) : null;
+    var upper = tol.upper != null && tol.upper !== '' ? Number(tol.upper) : null;
+    if (lower != null && !isFinite(lower)) lower = null;
+    if (upper != null && !isFinite(upper)) upper = null;
+    if (lower == null && upper == null) {
+        return { ok: null, resultText: '__', acceptanceLimitDisplay: 'N/A' };
+    }
+    var ok = true;
+    var iw = w1 != null ? Number(w1) : NaN;
+    var fw = w2 != null ? Number(w2) : NaN;
+    if (!isFinite(iw) || !isFinite(fw)) {
+        return { ok: null, resultText: '__', acceptanceLimitDisplay: display };
+    }
+    if (pct) {
+        // Percentage: lower = max loss % of W1; upper = max gain % of W1
+        // (same semantics as absolute GM bounds — not a friability band).
+        if (lower != null && fw < (iw * (1 - lower / 100))) ok = false;
+        if (upper != null && fw > (iw * (1 + upper / 100))) ok = false;
+    } else {
+        // Absolute: lower = max grams below W1; upper = max grams above W1.
+        if (lower != null && fw < (iw - lower)) ok = false;
+        if (upper != null && fw > (iw + upper)) ok = false;
+    }
+    return {
+        ok: ok,
+        resultText: ok ? 'Passed' : 'Failed',
+        acceptanceLimitDisplay: display
     };
 }
 
@@ -1522,6 +1930,7 @@ var PAGE_TITLES = {
     'quick-test-steps': 'Quick Test — Steps',
     'create-recipe-step1': 'Create Recipe',
     'create-recipe-step2': 'Create Recipe — Steps',
+    'friability-tolerance': 'Friability Tolerance',
     'manage-recipes': null,
     'manage-members': 'Manage Profiles',
     'manage-user-groups': 'Manage Profile Powers',
@@ -1693,12 +2102,9 @@ function auditTestRunStarted(rec) {
 }
 
 function auditTestRunFinished(reportId) {
-    logAuditEvent('Test finished', 'Test run completed | report id ' + (reportId != null ? reportId : '--'), {
-        eventType: 'lifecycle',
-        entityType: 'report',
-        entityId: reportId != null ? reportId : '',
-        extra: { reportId: reportId }
-    });
+    // Server _audit_report_created owns Test performed / Report saved on create.
+    // Avoid a second client "Test finished" row for the same save.
+    void reportId;
 }
 
 function auditTestRunAborted(reason) {
@@ -1963,6 +2369,11 @@ function refreshShellAccessVisibility() {
             ok = true;
         } else if (page === 'validate' && u && typeof canAccessValidationOrCalibration === 'function') {
             ok = canAccessValidationOrCalibration(u);
+        } else if (page === 'reports' && u && typeof canAccess === 'function') {
+            ok = canAccess(u, 'reports-view')
+                || canAccess(u, 'audit-view')
+                || canAccess(u, 'export-usb')
+                || canAccess(u, 'export-approve');
         } else if (u && typeof canAccess === 'function') {
             ok = canAccess(u, feat);
         } else if (!u) {
@@ -2128,6 +2539,13 @@ function goToPage(pageName) {
     }
     if (pageName === 'create-recipe-step1') {
         setTimeout(function () {
+            // Returning from Set Tolerance with a fresh draft: keep pending plausibility.
+            if (_preservePendingToleranceOnRecipePage) {
+                _preservePendingToleranceOnRecipePage = false;
+                if (typeof applyRecipeModeToFields === 'function') applyRecipeModeToFields();
+                if (typeof updateFriabilityToleranceStatusUi === 'function') updateFriabilityToleranceStatusUi();
+                return;
+            }
             if (window.currentEditingRecipeId && typeof loadRecipeForEdit === 'function') {
                 loadRecipeForEdit();
             } else if (typeof applyRecipeModeToFields === 'function') {
@@ -2216,6 +2634,8 @@ function goBack() {
         goToPage('manage-recipes');
     } else if (pageId === 'page-create-recipe-step2') {
         goToPage('create-recipe-step1');
+    } else if (pageId === 'page-friability-tolerance') {
+        cancelFriabilityTolerance();
     } else if (pageId === 'page-report-preview') {
         if (typeof guardReportPreviewNavigation === 'function' && guardReportPreviewNavigation('reports')) {
             return;
@@ -2799,7 +3219,7 @@ function logout() {
     }
 
     if (pendingGate) {
-        showAppModal('You cannot log out until this report has been approved on the preview screen.', 'Report');
+        showAppModal('You cannot log out until this report has been approved, or tap Approve later to leave it under Unapproved Reports.', 'Report');
         var rid = currentReportId || (window._reportApprovalGate && window._reportApprovalGate.reportId);
         if (rid && typeof openReportPreview === 'function') openReportPreview(rid);
         return;
@@ -2985,6 +3405,10 @@ function loginBiometric() {
         }
         if (result.status === 403 && data && data.passwordChangeRequired && data.username) {
             showMandatoryPasswordResetScreen(data.username);
+            return;
+        }
+        if (result.status === 403 && data && data.passwordExpired && data.username) {
+            showPasswordExpiredResetScreen(data.username, '');
             return;
         }
         var msg = (data && data.error) ? String(data.error) : 'Biometric login failed.';
@@ -3210,6 +3634,8 @@ function _biometricEnrollCaptureStep(username, step, opts) {
     opts = opts || {};
     var body = { username: username, step: step };
     if (opts.draftEnroll) body.draftEnroll = true;
+    // Enable flow keeps account disabled until enroll/skip commits; allow enroll anyway.
+    if (opts.enableFlow) body.enableFlow = true;
     return apiRequest(API_BASE + '/api/biometric/enroll/capture', {
         method: 'POST',
         body: body
@@ -3266,8 +3692,10 @@ function enrollMemberBiometric() {
 
     var hasCreateDraft = !!(window._pendingNewMemberDraft || (typeof _pendingNewMemberDraft !== 'undefined' && _pendingNewMemberDraft));
     var useDraftEnroll = hasCreateDraft;
+    var enableFlow = !!(window._pendingEnableMemberDraft || (typeof _pendingEnableMemberDraft !== 'undefined' && _pendingEnableMemberDraft));
     // Do NOT persist the profile until Skip or successful enroll completes.
     var ensureMember = Promise.resolve(null);
+    var captureOpts = { draftEnroll: useDraftEnroll, enableFlow: enableFlow };
 
     showBiometricEnrollUi({
         enrollMode: true,
@@ -3280,7 +3708,7 @@ function enrollMemberBiometric() {
     });
 
     ensureMember.then(function () {
-        return _biometricEnrollCaptureStep(username, 1, { draftEnroll: useDraftEnroll });
+        return _biometricEnrollCaptureStep(username, 1, captureOpts);
     }).then(function (data) {
         if (_biometricEnrollCancelled) return;
         if (!data || !data.ok) {
@@ -3309,7 +3737,7 @@ function enrollMemberBiometric() {
             fingerState: 'scan',
             scanning: true
         });
-        return _biometricEnrollCaptureStep(username, 2, { draftEnroll: useDraftEnroll });
+        return _biometricEnrollCaptureStep(username, 2, captureOpts);
     }).then(function (data) {
         if (_biometricEnrollCancelled) return;
         if (!data) return;
@@ -3491,11 +3919,11 @@ function _populateAuditFilterDropdowns(userEl, actionEl, fullList) {
         'USP 1 adapter error', 'USP 2 adapter error', 'Adapter check error',
         'Validation performed', 'Report saved', 'Report generated', 'Report approved',
         'Report aborted', 'Report aborted (power loss)', 'Report PDF generated',
-        'Audit trails viewed', 'Export completed',
+        'Audit log viewed', 'Export completed', 'Audit trail export failed',
         'Recipe created', 'Recipe edited', 'Recipe approved', 'Power interruption',
         'Approval verification', 'Disable Recipe', 'Recipe disabled',
         'Added new user', 'Password changed', 'User create', 'User update',
-        'User disable', 'User enable', 'User unlock'
+        'User disable', 'User enabled', 'User unlocked', 'User locked'
     ];
     coreActions.forEach(function (a) {
         if (actions.indexOf(a) === -1) actions.push(a);
@@ -3801,14 +4229,35 @@ function showReportExportRetentionModal(reportsScheduled) {
     });
 }
 
-function _confirmReportExportAfterUsb(evt, titleText) {
+function _confirmReportExportAfterUsb(evt, titleText, retryReportIds) {
     var exportId = evt && evt.export_id ? evt.export_id : '';
+    var retryIds = Array.isArray(retryReportIds) ? retryReportIds.slice() : (window._pendingExportRetryIds || null);
     showReportExportVerifyModal().then(function (verified) {
         if (!verified) {
-            showAppModal(
-                'Export not verified. Check the USB pendrive and use Export Reports again when ready.\n\nNo data will be erased until you confirm a successful export.',
-                titleText
-            );
+            var failBody = { export_id: exportId, verified: false };
+            showLoadingOverlay(titleText || 'Export Reports', 'Recording failed export...', { cancellable: false });
+            apiRequest(API_BASE + '/api/reports/export/confirm', {
+                method: 'POST',
+                body: failBody
+            }).catch(function () { return null; }).then(function () {
+                hideLoadingOverlay();
+                if (retryIds && retryIds.length) {
+                    showAppModal(
+                        'Export failed. Exporting again...',
+                        titleText || 'Export Reports',
+                        function () {
+                            if (typeof _exportReportsWithFlow === 'function') {
+                                _exportReportsWithFlow(retryIds, { title: titleText || 'Export Reports' });
+                            }
+                        }
+                    );
+                } else {
+                    showAppModal(
+                        'Export failed. Check the USB pendrive and use Export Reports again when ready.\n\nNo data will be erased until you confirm a successful export.',
+                        titleText || 'Export Reports'
+                    );
+                }
+            });
             return;
         }
         if (!exportId) {
@@ -3857,6 +4306,7 @@ function _ensureExportApprovalToken() {
 
 function _exportReportsWithFlow(reportIds, opts) {
     var ids = (reportIds || []).map(function (x) { return parseInt(x, 10); }).filter(function (x) { return !isNaN(x) && x > 0; });
+    window._pendingExportRetryIds = ids.slice();
     if (!ids.length) {
         showAppModal('No reports selected to export.', 'Export');
         return Promise.resolve(null);
@@ -4007,7 +4457,7 @@ function _handleExportEvent(evt, titleText) {
         setTimeout(function () {
             hideLoadingOverlay();
             if (evt.ok && evt.export_id) {
-                _confirmReportExportAfterUsb(evt, titleText);
+                _confirmReportExportAfterUsb(evt, titleText, window._pendingExportRetryIds || null);
             } else if (evt.ok) {
                 showAppModal(_summariseExportResult(evt), titleText);
             } else {
@@ -4087,8 +4537,10 @@ function _saveReportPdfSilent(reportId) {
 function refreshQuickTestForm() {
     var pn = document.getElementById('quick-product-name');
     var bn = document.getElementById('quick-batch-number');
+    var ar = document.getElementById('quick-ar-number');
     if (pn) pn.value = '';
     if (bn) bn.value = '';
+    if (ar) ar.value = '';
     window._quickStepTaps = null;
     window._quickStepCount = null;
     var qtot = document.getElementById('quick-custom-total-taps');
@@ -4176,8 +4628,10 @@ function applyQuickRecipeModeToFields() {
 function startQuickTestRunFromParams() {
     var nameEl = document.getElementById('quick-product-name');
     var batchEl = document.getElementById('quick-batch-number');
+    var arEl = document.getElementById('quick-ar-number');
     var productName = nameEl && nameEl.value ? nameEl.value.trim() : '';
     var batchNumber = batchEl && batchEl.value ? batchEl.value.trim() : '';
+    var arNumber = arEl && arEl.value ? arEl.value.trim() : '';
     var speedEl = document.getElementById('quick-recipe-speed');
     var timeEl = document.getElementById('quick-recipe-time');
     var countEl = document.getElementById('quick-recipe-tablet-count');
@@ -4226,6 +4680,7 @@ function startQuickTestRunFromParams() {
         batchNumber: batchNumber,
         batchNumber1: batchNumber,
         batchNumber2: drumCount === 2 ? batchNumber : null,
+        arNumber: arNumber || '',
         speed: speed,
         timeSeconds: timeSeconds,
         timeMinutes: timeSeconds != null ? formatSecondsToMmSs(timeSeconds) : null,
@@ -4342,6 +4797,9 @@ function saveRecipeFromParams() {
 
     var recipe = {
         productName: productName,
+        friabilityTolerance: (typeof getPendingFriabilityToleranceOrNull === 'function')
+            ? getPendingFriabilityToleranceOrNull()
+            : null,
         speed: speed,
         timeSeconds: timeSeconds,
         timeMinutes: timeSeconds != null ? formatSecondsToMmSs(timeSeconds) : null,
@@ -4374,6 +4832,8 @@ function saveRecipeFromParams() {
         var headers = token ? { 'X-Approval-Verify-Token': token } : {};
         return apiRequest(url, { method: method, headers: headers, body: recipe }).then(function (result) {
             window.currentEditingRecipeId = null;
+            window._friabilityToleranceDirty = false;
+            _preservePendingToleranceOnRecipePage = false;
             goToPage('manage-recipes');
             if (typeof loadManageRecipes === 'function') loadManageRecipes();
             var rid = (result && result.id != null) ? result.id : ((result && result.recipe && result.recipe.id != null) ? result.recipe.id : null);
@@ -4395,56 +4855,26 @@ function refreshAuditTrailIfVisible() {
 }
 
 function logTestReportSavedAudit(reportId, payload) {
-    if (reportId == null) return Promise.resolve();
-    var label = (payload && payload.name) ? payload.name : ('Report ' + reportId);
-    var recipe = (payload && payload.recipe) || window.activeTestRecipe || {};
-    var isQuick = !!(recipe && recipe.quickTest);
-    var isAborted = !!(payload && (
-        payload.status === 'Aborted' ||
-        String((payload.testData && payload.testData.status) || '').toLowerCase() === 'aborted'
-    ));
-    var reportType = String((payload && payload.type) || '').toLowerCase();
-    var entityOpts = { eventType: 'lifecycle', entityType: 'report', entityId: reportId, entityName: label };
-    var chain = Promise.resolve();
-    if (isAborted) {
-        var abortAction = reportType === 'validation' ? 'Validation aborted' : 'Test aborted';
-        chain = chain.then(function () { return logAuditEvent(abortAction, label + ' | report id ' + reportId, entityOpts); });
-    } else if (reportType === 'validation') {
-        chain = chain.then(function () { return logAuditEvent('Validation finished', label + ' | report id ' + reportId, entityOpts); })
-            .then(function () { return logAuditEvent('Validation performed', label + ' | report id ' + reportId, entityOpts); });
-    } else {
-        chain = chain.then(function () { return logAuditEvent('Test finished', label + ' | report id ' + reportId, entityOpts); })
-            .then(function () { return logAuditEvent(isQuick ? 'Quick test performed' : 'Test performed', label + ' | report id ' + reportId, entityOpts); });
-    }
-    return chain.then(function () { return logAuditEvent('Report saved', label + ' | report id ' + reportId, entityOpts); })
-        .then(function () { refreshAuditTrailIfVisible(); });
+    // Lifecycle rows for create are written server-side in _audit_report_created.
+    // Client only refreshes the audit tab if it is already open.
+    void reportId;
+    void payload;
+    refreshAuditTrailIfVisible();
+    return Promise.resolve();
 }
 
 function exportFromSelection(type) {
     if (type === 'audit') {
-        exportAuditTrails();
+        if (typeof exportAuditTrails === 'function') exportAuditTrails();
         return;
     }
-    var exportFilter = (currentReportFilter === 'test' || currentReportFilter === 'validation')
-        ? currentReportFilter : (lastReportListFilter || 'all');
-    showLoadingOverlay('Export Reports', 'Loading report list...', { cancellable: false });
-    apiRequest(API_BASE + '/api/data/reports?filter=' + encodeURIComponent(exportFilter)).then(function (data) {
-        var list = (data && data.reports) ? data.reports : [];
-        var ids = list.map(function (r) { return r && r.id ? parseInt(r.id, 10) : null; }).filter(function (x) { return x; });
-        hideLoadingOverlay();
-        if (!ids.length) {
-            showAppModal('No reports available for export in the selected filter.', 'Export Reports');
-            return;
-        }
-        showConfirmModal('Export ' + ids.length + ' report' + (ids.length === 1 ? '' : 's') + ' to USB (filter: ' + exportFilter + ')?', 'Export Reports')
-            .then(function (ok) {
-                if (!ok) return;
-                _exportReportsWithFlow(ids, { title: 'Export Reports (' + exportFilter + ')' });
-            });
-    }).catch(function (err) {
-        hideLoadingOverlay();
-        showAppModal('Failed to export reports: ' + (err && err.message ? err.message : 'Unknown error'), 'Export Reports');
-    });
+    // Leaktest parity: leaving the audit tab must not silently export audits as "reports".
+    if (typeof currentReportFilter !== 'undefined' && currentReportFilter === 'audit') {
+        currentReportFilter = 'all';
+    }
+    if (typeof exportFilteredReports === 'function') {
+        exportFilteredReports();
+    }
 }
 
 function saveMemberForm() {
@@ -4533,6 +4963,9 @@ function saveEditedMember() {
                         role: member.role
                     });
                 }
+                if (typeof setMemberBiometricSkipLabel === 'function') {
+                    setMemberBiometricSkipLabel('Keep the present one');
+                }
                 goToPage('member-biometric');
                 return Promise.reject(new Error('deferred-biometric'));
             }
@@ -4569,9 +5002,19 @@ function saveEditedMember() {
 function getReportDrumPassFail(preview) {
     var td = (preview && preview.testData) ? preview.testData : (preview || {});
     var map = (preview && preview.drumPassFail) || td.drumPassFail || {};
+    var results = td.stepResults || [];
+    function fromStep(idx) {
+        var r = results[idx] || {};
+        var sug = _tolerancePassFailSuggestionFromRow(r);
+        if (sug) return sug === 'PASS' ? 'Passed' : 'Failed';
+        if (r.resultText != null && String(r.resultText).trim() !== '' && String(r.resultText).trim() !== '__') {
+            return r.resultText;
+        }
+        return null;
+    }
     return {
-        drum1: map.drum1 || preview.approvalPassFail || '--',
-        drum2: map.drum2 || preview.approvalPassFail || '--'
+        drum1: map.drum1 || fromStep(0) || preview.approvalPassFail || '--',
+        drum2: map.drum2 || fromStep(1) || preview.approvalPassFail || '--'
     };
 }
 
@@ -4897,6 +5340,8 @@ function resetCreateRecipeStep1Form() {
 function startRecipeCreation() {
     window.currentEditingRecipeId = null;
     window._createRecipeDraft = null;
+    window._friabilityToleranceDirty = false;
+    _preservePendingToleranceOnRecipePage = false;
     var n = document.getElementById('recipe-product-name');
     var s = document.getElementById('recipe-speed');
     var t = document.getElementById('recipe-time');
@@ -4905,6 +5350,8 @@ function startRecipeCreation() {
     if (s) s.value = '';
     if (t) t.value = '';
     if (c) c.value = '';
+    window._pendingFriabilityTolerance = null;
+    if (typeof updateFriabilityToleranceStatusUi === 'function') updateFriabilityToleranceStatusUi();
     var uspRadio = document.querySelector('input[name="create-usp-mode"][value="USP"]');
     if (uspRadio) uspRadio.checked = true;
     var twoDrumRadio = document.querySelector('input[name="recipe-drum-count"][value="2"]');
@@ -5211,6 +5658,14 @@ function setValidationDrumSpinning(spinning) {
 }
 
 function initValidationRunPage() {
+    // Never wipe an in-flight / active validation — goToPage('validation-run')
+    // always schedules this init, and resetting would leave the ESP running.
+    if (validationRunBackendPending ||
+            validationRunState === 'starting' ||
+            validationRunState === 'running') {
+        return;
+    }
+
     lastValidationType = 'usp';
     _recomputeValidationExpectedRotations();
 
@@ -5450,6 +5905,9 @@ function enableMember(id) {
         if (typeof _populateMemberBiometricSummary === 'function') {
             _populateMemberBiometricSummary({ id: id, username: username, name: name, role: role });
         }
+        if (typeof setMemberBiometricSkipLabel === 'function') {
+            setMemberBiometricSkipLabel('Skip for Now');
+        }
         goToPage('member-biometric');
     }
     if (confirmFn) {
@@ -5537,13 +5995,22 @@ function loadReports(filterType, opts) {
     }
 
     if (bar) bar.style.display = 'none';
-    if (theadRow) theadRow.innerHTML = '<th>SL No</th><th>Report Name</th><th>Creation Time</th><th>Action</th>';
-    var filter = (filterType === 'test' || filterType === 'validation') ? filterType : 'all';
+    var showStatus = filterType === 'unapproved';
+    if (theadRow) {
+        theadRow.innerHTML = showStatus
+            ? '<th>SL No</th><th>Report Name</th><th>Status</th><th>Creation Time</th><th>Action</th>'
+            : '<th>SL No</th><th>Report Name</th><th>Creation Time</th><th>Action</th>';
+    }
+    var filter = (filterType === 'test' || filterType === 'validation' || filterType === 'unapproved')
+        ? filterType
+        : 'all';
     apiRequest(API_BASE + '/api/data/reports?filter=' + encodeURIComponent(filter)).then(function (data) {
         var list = (data && data.reports) ? data.reports : [];
         if (!list.length) {
             var emptyRow = document.createElement('tr');
-            emptyRow.innerHTML = '<td colspan="4">No reports.</td>';
+            emptyRow.innerHTML = showStatus
+                ? '<td colspan="5">No unapproved reports.</td>'
+                : '<td colspan="4">No reports.</td>';
             tbody.appendChild(emptyRow);
         } else {
             list.forEach(function (r, i) {
@@ -5553,17 +6020,28 @@ function loadReports(filterType, opts) {
                     if (!name) name = 'Validation - ' + (r.validationSubtype === 'load' ? 'USP 2' : 'USP 1');
                 }
                 if (!name) name = (r.recipe && r.recipe.productName) || 'Report ' + (r.id || (i + 1));
+                name = String(name).replace(/\bAborted\b/gi, 'Not Completed');
                 var createdRaw = r.createdAt || r.completedAt || r.created || '';
                 var created = (typeof formatReportDate === 'function')
                     ? formatReportDate(createdRaw)
                     : createdRaw;
-                row.innerHTML = '<td>' + (i + 1) + '</td><td>' + name + '</td><td>' + created + '</td><td><button class="reports-open-btn" onclick="openReportPreview(' + (r.id || 0) + ')">Open</button></td>';
+                if (showStatus) {
+                    var appr = String(r.reportApprovalStatus || '').trim().toLowerCase();
+                    var statusLabel = appr === 'pending' ? 'Unapproved'
+                        : (appr === 'aborted' ? 'Not Completed' : (appr || '--'));
+                    var statusClass = appr === 'pending' ? 'report-status-pending' : '';
+                    row.innerHTML = '<td>' + (i + 1) + '</td><td>' + name + '</td><td><span class="report-status-badge ' + statusClass + '">' + statusLabel + '</span></td><td>' + created + '</td><td><button class="reports-open-btn" onclick="openReportPreview(' + (r.id || 0) + ')">Open</button></td>';
+                } else {
+                    row.innerHTML = '<td>' + (i + 1) + '</td><td>' + name + '</td><td>' + created + '</td><td><button class="reports-open-btn" onclick="openReportPreview(' + (r.id || 0) + ')">Open</button></td>';
+                }
                 tbody.appendChild(row);
             });
         }
     }).catch(function () {
         var emptyRow = document.createElement('tr');
-        emptyRow.innerHTML = '<td colspan="4">Unable to load reports.</td>';
+        emptyRow.innerHTML = showStatus
+            ? '<td colspan="5">Unable to load reports.</td>'
+            : '<td colspan="4">Unable to load reports.</td>';
         tbody.appendChild(emptyRow);
     });
 }
@@ -5664,7 +6142,8 @@ function filterReports(type) {
     }
     var wasAudit = currentReportFilter === 'audit';
     var willAudit = type === 'audit';
-    loadReports(type, { logView: willAudit && !wasAudit });
+    // log_view=1 only on intentional switch into the audit tab (not refresh/filter/dropdown).
+    loadReports(type, willAudit && !wasAudit ? { logView: true } : {});
     if (wasAudit === willAudit) return;
     if (willAudit) {
         _auditActivePage = 'audits';
@@ -5763,10 +6242,22 @@ function exportAuditTrails() {
                                 var exportId = res.export_id || '';
                                 showAuditExportVerifyModal().then(function (verified) {
                                     if (!verified) {
-                                        showAppModal(
-                                            'Export not verified. Check the USB pendrive and use Export Audit Trails again when ready.\n\nNo data will be erased until you confirm a successful export.',
-                                            titleText
-                                        );
+                                        showLoadingOverlay(titleText, 'Recording failed export...', { cancellable: false });
+                                        apiRequest(API_BASE + '/api/audit/export/confirm', {
+                                            method: 'POST',
+                                            body: { export_id: exportId, verified: false }
+                                        }).catch(function () { return null; }).then(function () {
+                                            hideLoadingOverlay();
+                                            showAppModal(
+                                                'Export failed. Exporting audit trails again...',
+                                                titleText,
+                                                function () {
+                                                    if (typeof exportAuditTrails === 'function') {
+                                                        exportAuditTrails();
+                                                    }
+                                                }
+                                            );
+                                        });
                                         return;
                                     }
                                     if (!exportId) {
@@ -5994,6 +6485,7 @@ function populateRecipePrintPreview(recipe, factorySettings) {
     setRecipePrintEl('recipe-print-instrument-no', fs.instrumentId || 'N/A');
     setRecipePrintEl('recipe-print-previous-val', fs.lastValidationDate || 'N/A');
     setRecipePrintEl('recipe-print-next-validation', fs.nextValidationDate || 'N/A');
+    // Keep "Product: " in the HTML heading; only fill the name span.
     setRecipePrintEl('recipe-print-product', recipe.productName || recipe.name || '--');
     setRecipePrintEl('recipe-print-usp', recipeTestModeLabel(recipe));
     var rpm = recipeRpm(recipe);
@@ -6135,10 +6627,17 @@ function openReportPreview(reportId, options) {
                 showAppModal('Could not render report preview: ' + (populateErr && populateErr.message ? populateErr.message : 'Display error'), 'Reports');
                 return;
             }
-            setReportApprovalGateFromPreview(data.preview, reportId);
+            // Hard lock only after a just-finished test/validation (setGate: true).
+            // Opening from Unapproved/All reports must not trap the next logged-in user.
+            if (options.setGate) {
+                setReportApprovalGateFromPreview(data.preview, reportId);
+            } else if (!hasActiveReportApprovalGate() ||
+                (window._reportApprovalGate && Number(window._reportApprovalGate.reportId) === Number(reportId))) {
+                clearReportApprovalGate();
+            }
             applyReportPreviewLockUi(data.preview);
             goToPage('report-preview');
-            startReportApprovalPollIfLocked();
+            if (options.setGate) startReportApprovalPollIfLocked();
             setTimeout(function () {
                 if (isReportPreviewNavigationLocked(data.preview)) {
                     scrollReportPendingBannerIntoView();
@@ -6254,7 +6753,8 @@ function _populateLegacyReportPreview(preview) {
     }
 
     setReportEl('report-product-name', recipe.productName || td.productName);
-    setReportEl('report-batch-no', recipe.batchNumber || td.batchNumber || '--');
+    setReportEl('report-batch-number', recipe.batchNumber || td.batchNumber || '--');
+    setReportEl('report-ar-number', recipe.arNumber || td.arNumber || 'N/A');
 
     var startStr = formatReportDate(td.testStartTime || preview.createdAt);
     var endStr = formatReportDate(td.testEndTime || preview.completedAt || preview.createdAt);
@@ -6267,7 +6767,7 @@ function _populateLegacyReportPreview(preview) {
 
     var durationSec = td.durationSeconds;
     setReportEl('report-test-duration', (durationSec != null && durationSec >= 0) ? (durationSec + ' s') : '--');
-    setReportEl('report-test-status', td.status === 'aborted' ? 'Aborted' : 'Completed');
+    setReportEl('report-test-status', td.status === 'aborted' ? 'Not Completed' : 'Completed');
 
     var tbody = document.getElementById('report-test-data-body');
     if (tbody) {
@@ -6275,6 +6775,7 @@ function _populateLegacyReportPreview(preview) {
             (td.stepResults && td.stepResults.length) ||
             (td.drumCount != null ? td.drumCount : 1);
         var results = td.stepResults || [];
+        var tol = recipe.friabilityTolerance || td.friabilityTolerance || null;
         var rows = [];
         if (stepCount > 0) {
             for (var i = 0; i < stepCount; i++) {
@@ -6284,24 +6785,39 @@ function _populateLegacyReportPreview(preview) {
                 var w2 = (r.finalWeight != null && r.finalWeight !== '') ? r.finalWeight : td.finalWeight;
                 var diff = (r.weightDifference != null && r.weightDifference !== '') ? r.weightDifference : td.weightDifference;
                 var friability = (r.friabilityPercent != null && r.friabilityPercent !== '') ? r.friabilityPercent : td.friabilityPercent;
-                var trend = (r.weightTrend != null && r.weightTrend !== '') ? r.weightTrend : td.weightTrend;
+                var drumLabel = (r.drumLabel != null && String(r.drumLabel).trim() !== '')
+                    ? String(r.drumLabel)
+                    : ('Drum ' + (i + 1));
                 var w1Text = (w1 != null && w1 !== '' && !isNaN(parseFloat(w1))) ? _formatDensity(parseFloat(w1)) : '__';
                 var w2Text = (w2 != null && w2 !== '' && !isNaN(parseFloat(w2))) ? _formatDensity(parseFloat(w2)) : '__';
                 var diffText = (diff != null && diff !== '' && !isNaN(parseFloat(diff))) ? _formatDensity(parseFloat(diff)) : '__';
                 var friabilityText = (friability != null && friability !== '' && !isNaN(parseFloat(friability)))
                     ? (Math.round(parseFloat(friability) * 1000) / 1000).toFixed(3) + '%' : '__';
-                var trendText = (trend != null && String(trend).trim() !== '') ? String(trend) : '__';
-                var resText = (r.resultText != null && r.resultText !== '') ? r.resultText : (r.approvalPassFail || '__');
-                rows.push('<tr><td>' + (i + 1) + '</td><td>' + w1Text + '</td><td>' + w2Text + '</td><td>' + diffText + '</td><td>' + friabilityText + '</td><td>' + trendText + '</td><td>' + resText + '</td></tr>');
+                var accLim = (r.acceptanceLimitDisplay != null && String(r.acceptanceLimitDisplay).trim() !== '')
+                    ? String(r.acceptanceLimitDisplay)
+                    : ((typeof formatAcceptanceLimitDisplay === 'function') ? formatAcceptanceLimitDisplay(tol) : 'N/A');
+                var resText = (r.resultText != null && r.resultText !== '' && r.resultText !== '__')
+                    ? r.resultText
+                    : (r.approvalPassFail || preview.approvalPassFail || '__');
+                if (String(resText).trim().toLowerCase() === 'aborted') resText = 'Not Completed';
+                var sn = String(i + 1).padStart(2, '0');
+                rows.push(
+                    '<tr><td>' + sn + '</td><td>' + drumLabel + '</td><td>' + w1Text + '</td><td>' + w2Text +
+                    '</td><td>' + diffText + '</td><td>' + friabilityText + '</td><td>' + accLim +
+                    '</td><td>' + resText + '</td></tr>'
+                );
             }
             tbody.innerHTML = rows.join('');
         } else {
-            tbody.innerHTML = '<tr><td colspan="7">No test data</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="8">No test data</td></tr>';
         }
     }
 
     var remarksEl = document.getElementById('report-remarks-box');
-    if (remarksEl) remarksEl.textContent = preview.remarks || td.remarks || 'N/A';
+    if (remarksEl) {
+        var remRaw = preview.remarks || td.remarks || 'N/A';
+        remarksEl.textContent = (String(remRaw).trim().toLowerCase() === 'aborted') ? 'Not Completed' : remRaw;
+    }
 
     setReportEl('report-operated-by', preview.operatorName || td.operatorName || '--');
     setReportEl('report-employee-id', preview.employeeId || td.employeeId || '--');
@@ -6322,7 +6838,42 @@ function _populateLegacyReportPreview(preview) {
 
     setReportEl('report-approval-pass-fail', preview.approvalPassFail || '--');
     var apprRem = preview.approvalRemarks;
+    if (apprRem != null && String(apprRem).trim().toLowerCase() === 'aborted') apprRem = 'Not Completed';
     setReportEl('report-approval-remarks', (apprRem != null && String(apprRem).trim() !== '') ? apprRem : 'N/A');
+}
+
+var _A4_BOLD_HEADING_LINES = {
+    'Raise lab Equipment': true,
+    'Friability Test Report': true,
+    'FRIABILITY VALIDATION REPORT': true,
+    'RAISE LAB EQUIPMENT': true,
+    'General Information:': true,
+    'Product and In-Process Test Parameter Information:': true,
+    'Product and In-Process': true,
+    'Test Parameter Information:': true,
+    'In-Process Test Data:': true,
+    'In-Process Test': true,
+    'Completion Details:': true,
+    'In-Process Test Completion Details:': true,
+    'User Details:': true,
+    'APPROVAL': true
+};
+
+function _escapeHtmlText(s) {
+    return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+function a4TextToHtmlWithBoldHeadings(text) {
+    return String(text || '').split('\n').map(function (raw) {
+        var stripped = String(raw).trim();
+        var esc = _escapeHtmlText(raw);
+        if (_A4_BOLD_HEADING_LINES[stripped]) return '<strong>' + esc + '</strong>';
+        return esc;
+    }).join('\n');
 }
 
 function populateReportPreview(preview) {
@@ -6333,7 +6884,7 @@ function populateReportPreview(preview) {
     if (useA4) {
         _setReportPreviewDisplayMode('a4');
         var a4Pre = document.getElementById('report-a4-text-preview');
-        if (a4Pre) a4Pre.textContent = a4Text;
+        if (a4Pre) a4Pre.innerHTML = a4TextToHtmlWithBoldHeadings(a4Text);
     } else {
         _setReportPreviewDisplayMode('legacy');
         _populateLegacyReportPreview(preview);
@@ -6431,15 +6982,14 @@ function verifyReportApproverInline(method) {
         setReportApproveVerifyError('Enter Reviewer or Admin User ID and password.');
         return Promise.resolve(null);
     }
-    if (typeof isCurrentUserReportOperator === 'function' && isCurrentUserReportOperator(window._lastReportPreview)) {
-        var opUser = typeof getReportOperatedByUsername === 'function'
-            ? getReportOperatedByUsername(window._lastReportPreview) : '';
-        var enteredNorm = typeof normalizeReportUsername === 'function'
-            ? normalizeReportUsername(username) : String(username).trim().toLowerCase();
-        if (opUser && enteredNorm && enteredNorm === opUser) {
-            setReportApproveVerifyError('You cannot approve your own report. A Reviewer or Admin must sign below.');
-            return Promise.resolve(null);
-        }
+    // Block operator self-approval regardless of who currently holds the kiosk session.
+    var opUser = typeof getReportOperatedByUsername === 'function'
+        ? getReportOperatedByUsername(window._lastReportPreview) : '';
+    var enteredNorm = typeof normalizeReportUsername === 'function'
+        ? normalizeReportUsername(username) : String(username).trim().toLowerCase();
+    if (opUser && enteredNorm && enteredNorm === opUser) {
+        setReportApproveVerifyError('You cannot approve your own report. A Reviewer or Admin must sign below.');
+        return Promise.resolve(null);
     }
     return apiRequest(API_BASE + '/api/data/auth/approval-verify', {
         method: 'POST',
@@ -6515,10 +7065,11 @@ function submitReportApprove() {
         if (ok === true) {
             resetReportApproveForm();
             window._reportApproveFormReportId = null;
+            clearReportApprovalDeferred(id);
             clearReportApprovalGate();
             if (typeof _trClearTestRunCheckpoint === 'function') _trClearTestRunCheckpoint();
             showAppModal('Report approved.', 'Report');
-            openReportPreview(id, { setGate: true });
+            openReportPreview(id);
             setTimeout(function () {
                 _saveReportPdfSilent(id);
                 var row = document.getElementById('report-approved-by');
@@ -6550,10 +7101,11 @@ function submitReportApproveBiometric() {
         if (ok === true) {
             resetReportApproveForm();
             window._reportApproveFormReportId = null;
+            clearReportApprovalDeferred(id);
             clearReportApprovalGate();
             if (typeof _trClearTestRunCheckpoint === 'function') _trClearTestRunCheckpoint();
             showAppModal('Report approved.', 'Report');
-            openReportPreview(id, { setGate: true });
+            openReportPreview(id);
             setTimeout(function () {
                 _saveReportPdfSilent(id);
                 var row = document.getElementById('report-approved-by');
@@ -6643,9 +7195,10 @@ function confirmTestRunCompletionApproval() {
         if (ok === true) {
             closeTestRunCompletionApprovalModal();
             _pendingTestRunReportId = null;
+            clearReportApprovalDeferred(id);
             clearReportApprovalGate();
             showAppModal('Report approved.', 'Report');
-            openReportPreview(id, { setGate: true });
+            openReportPreview(id);
             setTimeout(function () {
                 scrollReportPreviewActionsIntoView();
             }, 400);
@@ -6764,6 +7317,7 @@ function initTestRunPage(recipe) {
     _tr.testStartIso = null;
     _tr.batchNumber1 = _tr.recipe.batchNumber1 || _tr.recipe.batchNumber || '--';
     _tr.batchNumber2 = _tr.recipe.batchNumber2 || '--';
+    _tr.arNumber = (_tr.recipe.arNumber != null ? String(_tr.recipe.arNumber).trim() : '') || '';
     _tr.initialWeight1 = _tr.recipe.initialWeight1 != null ? Number(_tr.recipe.initialWeight1) : null;
     _tr.initialWeight2 = _tr.recipe.initialWeight2 != null ? Number(_tr.recipe.initialWeight2) : null;
     _tr.initialWeight = _tr.drumCount === 2
@@ -6798,6 +7352,10 @@ function initTestRunPage(recipe) {
     _trEl('tr-batch-number').textContent = _tr.drumCount === 2
         ? ('D1: ' + _tr.batchNumber1 + ' | D2: ' + _tr.batchNumber2)
         : _tr.batchNumber1;
+    var arWrap = document.getElementById('tr-ar-number-wrap');
+    var arEl = document.getElementById('tr-ar-number');
+    if (arEl) arEl.textContent = _tr.arNumber || '--';
+    if (arWrap) arWrap.style.display = _tr.arNumber ? '' : 'none';
     _trEl('tr-speed').textContent = _tr.rpm + ' RPM';
     var trTargetEl = _trEl('tr-target-rot');
     var trModeEl = _trEl('tr-mode');
@@ -7103,9 +7661,9 @@ function trStartTest() {
     }
     if (_tr.initialWeight1 == null) {
         promptNumberModal({
-            title: 'Initial Weight - Drum 1',
-            message: 'Enter the initial tablet weight for Drum 1 before starting the test.',
-            placeholder: 'Weight', min: 0, step: '0.001',
+            title: 'Drum 1 grams',
+            message: 'Enter Drum 1 weight in grams.',
+            placeholder: 'grams', min: 0, step: '0.001',
             invalidMessage: 'Please enter a valid initial weight.'
         }).then(function (value) {
             if (value == null) return;
@@ -7118,9 +7676,9 @@ function trStartTest() {
     }
     if (_tr.drumCount === 2 && _tr.initialWeight2 == null) {
         promptNumberModal({
-            title: 'Initial Weight - Drum 2',
-            message: 'Enter the initial tablet weight for Drum 2 before starting the test.',
-            placeholder: 'Weight', min: 0, step: '0.001',
+            title: 'Drum 2 grams',
+            message: 'Enter Drum 2 weight in grams.',
+            placeholder: 'grams', min: 0, step: '0.001',
             invalidMessage: 'Please enter a valid initial weight.'
         }).then(function (value) {
             if (value == null) return;
@@ -7684,41 +8242,36 @@ function _trBuildCompletionReportPayload(opts) {
     }
     var modeLabel = _tr.completionMode === 'TIME' ? 'TIME' : 'COUNT';
     var targetLabel = _tr.completionMode === 'TIME' ? formatSecondsToMmSs(_tr.targetSeconds) : (_tr.targetRotations + ' Rotations');
+    var tol = recipe.friabilityTolerance || null;
     var stepResults = [];
-    if (_tr.drumCount === 2) {
-        [
-            { iw: _tr.initialWeight1, fw: _tr.finalWeight1 },
-            { iw: _tr.initialWeight2, fw: _tr.finalWeight2 }
-        ].forEach(function (row, idx) {
-            var iw = row.iw;
-            var fw = row.fw;
-            var diff = (iw != null && fw != null) ? (fw - iw) : null;
-            var fri = (iw != null && fw != null && iw > 0) ? (((iw - fw) / iw) * 100) : null;
-            stepResults.push({
-                drumLabel: 'Drum ' + (idx + 1),
-                initialWeight: iw,
-                finalWeight: fw,
-                weightDifference: diff,
-                friabilityPercent: fri,
-                weightTrend: diff > 0 ? 'Increased' : (diff < 0 ? 'Decreased' : 'No change'),
-                resultText: '__'
-            });
-        });
-    } else {
+    function _pushDrumRow(label, iw, fw) {
+        var diff = (iw != null && fw != null) ? (fw - iw) : null;
+        var fri = (iw != null && fw != null && iw > 0) ? (((iw - fw) / iw) * 100) : null;
+        var evalRes = (typeof evaluateFriabilityTolerance === 'function')
+            ? evaluateFriabilityTolerance(iw, fw, fri, tol)
+            : { ok: null, resultText: '__', acceptanceLimitDisplay: 'N/A' };
         stepResults.push({
-            drumLabel: 'Drum 1',
-            initialWeight: _tr.initialWeight1,
-            finalWeight: _tr.finalWeight,
-            weightDifference: weightDifference,
-            friabilityPercent: friabilityPercent,
-            weightTrend: weightTrend,
-            resultText: '__'
+            drumLabel: label,
+            initialWeight: iw,
+            finalWeight: fw,
+            weightDifference: diff,
+            friabilityPercent: fri,
+            weightTrend: diff > 0 ? 'Increased' : (diff < 0 ? 'Decreased' : 'No change'),
+            acceptanceLimitDisplay: evalRes.acceptanceLimitDisplay || 'N/A',
+            tolerancePassFail: evalRes.ok === true ? 'PASS' : (evalRes.ok === false ? 'FAIL' : null),
+            resultText: evalRes.resultText || '__'
         });
+    }
+    if (_tr.drumCount === 2) {
+        _pushDrumRow('Drum 1', _tr.initialWeight1, _tr.finalWeight1);
+        _pushDrumRow('Drum 2', _tr.initialWeight2, _tr.finalWeight2);
+    } else {
+        _pushDrumRow('Drum 1', _tr.initialWeight1, _tr.finalWeight);
     }
     // Stable start from first Start send; end is last checkpoint/"now" only.
     var startIso = _trEnsureTestStartIso();
     return {
-        name: 'Friability Test - ' + (recipe.productName || recipe.name || 'Recipe') + (isAborted ? ' (Aborted)' : ''),
+        name: 'Friability Test - ' + (recipe.productName || recipe.name || 'Recipe') + (isAborted ? ' (Not Completed)' : ''),
         type: 'test',
         status: isAborted ? 'Aborted' : 'Completed',
         createdAt: startIso,
@@ -7730,6 +8283,8 @@ function _trBuildCompletionReportPayload(opts) {
             recipe: recipe,
             productName: recipe.productName || recipe.name || '--',
             batchNumber: recipe.batchNumber || '--',
+            arNumber: recipe.arNumber || _tr.arNumber || '',
+            friabilityTolerance: tol,
             drumCount: _tr.drumCount,
             batchNumber1: _tr.batchNumber1,
             batchNumber2: _tr.drumCount === 2 ? _tr.batchNumber2 : null,
@@ -7937,6 +8492,8 @@ function approveSavedRecipeWithCredentials(recipeId, modalTitle, remarks) {
 
 function editRecipe(id) {
     window.currentEditingRecipeId = id;
+    window._friabilityToleranceDirty = false;
+    _preservePendingToleranceOnRecipePage = false;
     goToPage('create-recipe-step1');
 }
 
@@ -7974,6 +8531,12 @@ function loadRecipeForEdit() {
         }
         if (countEl && r.tabletCount != null && r.tabletCount !== '') countEl.value = String(r.tabletCount);
         if (mode === 'CUSTOM') applyRecipeModeToFields();
+        // Never clobber an in-session tolerance draft (e.g. Percentage just set).
+        if (window._friabilityToleranceDirty && window._pendingFriabilityTolerance) {
+            if (typeof updateFriabilityToleranceStatusUi === 'function') updateFriabilityToleranceStatusUi();
+        } else if (typeof setPendingFriabilityToleranceFromRecipe === 'function') {
+            setPendingFriabilityToleranceFromRecipe(r);
+        }
     }).catch(function () {});
 }
 
@@ -8095,6 +8658,7 @@ function openBatchNumberModal() {
             step: 1,
             batchNumber1: '',
             batchNumber2: '',
+            arNumber: '',
             initialWeight1: null,
             initialWeight2: null
         };
@@ -8103,6 +8667,13 @@ function openBatchNumberModal() {
     var drumLabel = (ctx && ctx.drumCount === 2) ? ('Drum ' + ctx.step) : 'Drum 1';
     if (titleEl) titleEl.textContent = 'Enter Batch Number (' + drumLabel + ')';
     if (labelEl) labelEl.textContent = 'Batch Number (' + drumLabel + ')';
+    var arWrap = document.getElementById('load-recipe-ar-wrap');
+    var arInput = document.getElementById('load-recipe-ar-input');
+    // Ask for AR once on first drum step only (run-level, not per drum).
+    if (arWrap) arWrap.style.display = (!ctx || ctx.step === 1) ? '' : 'none';
+    if (arInput && (!ctx || ctx.step === 1)) {
+        arInput.value = (ctx && ctx.arNumber) ? ctx.arNumber : '';
+    }
     if (overlay) overlay.style.display = 'flex';
     if (input) {
         if (ctx && ctx.step === 2) input.value = ctx.batchNumber2 || '';
@@ -8117,6 +8688,8 @@ function closeBatchNumberModal() {
     if (overlay) overlay.style.display = 'none';
     var input = document.getElementById('load-recipe-batch-input');
     if (input) input.value = '';
+    var arInput = document.getElementById('load-recipe-ar-input');
+    if (arInput) arInput.value = '';
     pendingRecipeToLoad = null;
     pendingRecipeLoadContext = null;
 }
@@ -8139,6 +8712,7 @@ function _finalizeRecipeLoad(recipe, ctx) {
     recipe.drumCount = drumCount;
     recipe.batchNumber1 = resolvedCtx.batchNumber1 || '--';
     recipe.initialWeight1 = resolvedCtx.initialWeight1;
+    recipe.arNumber = resolvedCtx.arNumber != null ? String(resolvedCtx.arNumber).trim() : '';
     if (drumCount === 2) {
         recipe.batchNumber2 = resolvedCtx.batchNumber2 || '--';
         recipe.initialWeight2 = resolvedCtx.initialWeight2;
@@ -8151,7 +8725,8 @@ function _finalizeRecipeLoad(recipe, ctx) {
         : recipe.batchNumber1;
     pendingRecipeLoadContext = null;
     pendingRecipeToLoad = null;
-    logAuditEvent('Loaded recipe', (recipe.productName || 'Recipe') + ', batch ' + (recipe.batchNumber || '--'), {
+    logAuditEvent('Loaded recipe', (recipe.productName || 'Recipe') + ', batch ' + (recipe.batchNumber || '--') +
+        (recipe.arNumber ? (', AR ' + recipe.arNumber) : ''), {
         eventType: 'lifecycle'
     });
     startTestRun(recipe);
@@ -8159,7 +8734,9 @@ function _finalizeRecipeLoad(recipe, ctx) {
 
 function confirmBatchNumberAndLoad() {
     var input = document.getElementById('load-recipe-batch-input');
+    var arInput = document.getElementById('load-recipe-ar-input');
     var batch = input ? input.value.trim() : '';
+    var arNumber = arInput ? String(arInput.value || '').trim() : '';
     if (!pendingRecipeToLoad) {
         closeBatchNumberModal();
         return;
@@ -8176,13 +8753,16 @@ function confirmBatchNumberAndLoad() {
     var recipe = Object.assign({}, pendingRecipeToLoad);
     var overlay = document.getElementById('batch-number-modal');
     if (overlay) overlay.style.display = 'none';
+    if (ctx.step === 1) {
+        ctx.arNumber = arNumber;
+    }
     if (ctx.drumCount === 1) {
         ctx.batchNumber1 = batch;
         if (ctx.initialWeight1 == null) {
             promptNumberModal({
-                title: 'Initial Weight - Drum 1',
-                message: 'Enter the initial weight for Drum 1.',
-                placeholder: 'Weight',
+                title: 'Drum 1 grams',
+                message: 'Enter Drum 1 weight in grams.',
+                placeholder: 'grams',
                 min: 0,
                 step: '0.001',
                 invalidMessage: 'Please enter a valid initial weight.'
@@ -8203,9 +8783,9 @@ function confirmBatchNumberAndLoad() {
     if (ctx.step === 1) {
         ctx.batchNumber1 = batch;
         promptNumberModal({
-            title: 'Initial Weight - Drum 1',
-            message: 'Enter the initial weight for Drum 1.',
-            placeholder: 'Weight',
+            title: 'Drum 1 grams',
+            message: 'Enter Drum 1 weight in grams.',
+            placeholder: 'grams',
             min: 0,
             step: '0.001',
             invalidMessage: 'Please enter a valid initial weight.'
@@ -8223,9 +8803,9 @@ function confirmBatchNumberAndLoad() {
 
     ctx.batchNumber2 = batch;
     promptNumberModal({
-        title: 'Initial Weight - Drum 2',
-        message: 'Enter the initial weight for Drum 2.',
-        placeholder: 'Weight',
+        title: 'Drum 2 grams',
+        message: 'Enter Drum 2 weight in grams.',
+        placeholder: 'grams',
         min: 0,
         step: '0.001',
         invalidMessage: 'Please enter a valid initial weight.'
@@ -8941,7 +9521,7 @@ function buildAbortedValidationReportPayload() {
     var user = window.currentUser || {};
     var now = (typeof formatLocalWallClockIso === 'function') ? formatLocalWallClockIso() : new Date().toISOString();
     return {
-        name: 'Validation - USP - Aborted',
+        name: 'Validation - USP - Not Completed',
         type: 'validation',
         validationSubtype: 'usp',
         validationRuns: [run],
@@ -9148,6 +9728,7 @@ function renderValidationDetailsInPreview(preview) {
             var expectedDisplay = (tol != null && expected !== '--') ? (String(expected) + ' (±' + String(tol) + ')') : expected;
             var actual = run.actualRotationCount != null ? run.actualRotationCount : (run.actualTapCount != null ? run.actualTapCount : '--');
             var status = run.status || '--';
+            if (String(status).trim().toLowerCase() === 'aborted') status = 'Not Completed';
             rows.push('<tr><th colspan="4" class="report-validation-usp-header">' + usp + ' validation</th></tr>');
             rows.push('<tr><th>Date / Time</th><td colspan="3">' + dateStr + '</td></tr>');
             rows.push('<tr><th>Procedure</th><td>' + usp + '</td><th>RPM</th><td>' + rpm + '</td></tr>');
@@ -9164,6 +9745,7 @@ function renderValidationDetailsInPreview(preview) {
         var expectedDisplay = (tol != null && expected !== '--') ? (String(expected) + ' (±' + String(tol) + ')') : expected;
         var actual = td.actualRotationCount != null ? td.actualRotationCount : (td.actualTapCount != null ? td.actualTapCount : '--');
         var status = td.status || preview.status || '--';
+        if (String(status).trim().toLowerCase() === 'aborted') status = 'Not Completed';
         rows.push('<tr><th>Date / Time</th><td colspan="3">' + dateStr + '</td></tr>');
         rows.push('<tr><th>Procedure</th><td>' + usp + '</td><th>RPM</th><td>' + rpm + '</td></tr>');
         rows.push('<tr><th>Duration</th><td>' + duration + '</td><th>Status</th><td>' + status + '</td></tr>');
@@ -9198,16 +9780,7 @@ function completeValidationRunAfterDuration() {
     }
     _resetValidationRunActionButtonToStart();
 
-    logAuditEvent('Validation finished', 'USP validation: ' + (isPass ? 'Pass' : 'Fail'), {
-        eventType: 'lifecycle',
-        entityType: 'validation',
-        extra: {
-            validationType: 'usp',
-            status: isPass ? 'Pass' : 'Fail',
-            actualRotationCount: validationRunCurrentCount,
-            expectedRotationCount: validationRunTarget
-        }
-    });
+    // Validation performed is audited when the combined report is saved (server).
 
     validationSessionResults.usp = buildValidationRunSnapshot(isPass);
     validationCompletion.usp = true;
@@ -9225,7 +9798,26 @@ function startValidationOnBackend() {
 }
 
 function stopValidationOnBackend() {
-    return apiRequest(API_BASE + '/api/hardware/validation/load/stop', { method: 'POST' });
+    return apiRequest(API_BASE + '/api/hardware/friability/stop', { method: 'POST' });
+}
+
+function validationAdapterLabel() {
+    return 'USP';
+}
+
+function verifyValidationAdapter() {
+    return Promise.resolve({ ok: true, skipped: true });
+}
+
+function showValidationAdapterCheckModal() {
+    showAppModal('Adapter check is not used on the Friability Tester.', 'Validation');
+}
+
+function _validationErrorIsAdapterRelated(errText) {
+    var text = String(errText || '').trim().toLowerCase();
+    if (!text) return false;
+    if (text === 'adapter_mismatch' || text === 'adapt,error') return true;
+    return text.indexOf('adapter') !== -1;
 }
 
 function toggleValidationRunState() {
@@ -9246,6 +9838,8 @@ function toggleValidationRunState() {
             setValRunEl('val-run-status', 'Ready');
             setValRunEl('val-run-status-sub', 'Press Start to begin');
             _setValRunStatusStyle('ready');
+            // ESP may already be spinning if the start command was written before ack failed.
+            stopValidationOnBackend().catch(function () {});
             if (err && err.message === 'adapter_check') {
                 showValidationAdapterCheckModal({ source: 'start' });
             } else {
@@ -9585,26 +10179,101 @@ function disableUserGroup(id) {
 }
 
 
+
+function _selectedUserGroupMeta() {
+    var sel = document.getElementById('add-member-user-group');
+    if (!sel || !String(sel.value || '').trim()) return null;
+    var g = (_userGroupsCache || []).find(function (x) { return String(x.id) === String(sel.value); });
+    if (!g) return null;
+    return {
+        id: g.id,
+        name: g.name || ('Group ' + g.id),
+        allow: (g.allow || []).slice(),
+        deny: (g.deny || []).slice()
+    };
+}
+
+function selectMemberUserGroup(groupId) {
+    var sel = document.getElementById('add-member-user-group');
+    if (sel) sel.value = String(groupId == null ? '' : groupId);
+    if (typeof _syncUserGroupPowerButtonSelection === 'function') _syncUserGroupPowerButtonSelection();
+    if (typeof applySelectedUserGroupToMemberForm === 'function') applySelectedUserGroupToMemberForm();
+}
+
+function _syncUserGroupPowerButtonSelection() {
+    var sel = document.getElementById('add-member-user-group');
+    var grid = document.getElementById('add-member-user-group-buttons');
+    if (!grid) return;
+    var cur = sel ? String(sel.value || '') : '';
+    var buttons = grid.querySelectorAll('.profile-power-btn');
+    for (var i = 0; i < buttons.length; i++) {
+        var btn = buttons[i];
+        btn.classList.toggle('is-selected', String(btn.getAttribute('data-group-id') || '') === cur);
+    }
+}
+
+function _renderUserGroupPowerButtons(preferredId) {
+    var sel = document.getElementById('add-member-user-group');
+    var grid = document.getElementById('add-member-user-group-buttons');
+    if (!grid) return;
+    grid.innerHTML = '';
+    var groups = _userGroupsCache || [];
+    if (!groups.length) {
+        grid.innerHTML = '<div class="profile-power-empty">No active profile powers yet. Create one in Settings → Profile Powers.</div>';
+        if (sel) sel.value = '';
+        return;
+    }
+    groups.forEach(function (g) {
+        if (!g) return;
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'profile-power-btn';
+        btn.setAttribute('data-group-id', String(g.id));
+        btn.textContent = g.name || ('Group ' + g.id);
+        btn.addEventListener('click', function () {
+            if (typeof selectMemberUserGroup === 'function') selectMemberUserGroup(g.id);
+        });
+        grid.appendChild(btn);
+    });
+    var pick = (preferredId != null && preferredId !== '') ? String(preferredId) : (sel ? String(sel.value || '') : '');
+    if (sel) sel.value = pick;
+    _syncUserGroupPowerButtonSelection();
+}
+
 function _loadUserGroupsIntoMemberForm(preferredId) {
     var sel = document.getElementById('add-member-user-group');
     if (!sel) return Promise.resolve();
     return apiRequest(API_BASE + '/api/data/user-groups?status=active', { method: 'GET' })
         .then(function (data) {
             _userGroupsCache = (data && data.groups && Array.isArray(data.groups)) ? data.groups : [];
-            sel.innerHTML = '<option value="">— Select profile power —</option>';
-            _userGroupsCache.forEach(function (g) {
-                var opt = document.createElement('option');
-                opt.value = String(g.id);
-                opt.textContent = g.name || ('Group ' + g.id);
-                sel.appendChild(opt);
-            });
+            var pick = '';
             if (preferredId != null && preferredId !== '') {
-                sel.value = String(preferredId);
+                pick = String(preferredId);
             } else if (typeof editingMemberId !== 'undefined' && editingMemberId != null) {
-                // leave blank until caller sets; do not restore stale create selection
-                sel.value = '';
+                pick = '';
             } else {
-                sel.value = '';
+                pick = '';
+            }
+            var grid = document.getElementById('add-member-user-group-buttons');
+            if (grid) {
+                if (sel.tagName === 'SELECT') {
+                    // replaced by hidden input in HTML; keep defensive path
+                }
+                sel.value = pick;
+                if (typeof _renderUserGroupPowerButtons === 'function') {
+                    _renderUserGroupPowerButtons(pick);
+                }
+            } else if (sel.tagName === 'SELECT') {
+                sel.innerHTML = '<option value="">— Select profile power —</option>';
+                _userGroupsCache.forEach(function (g) {
+                    var opt = document.createElement('option');
+                    opt.value = String(g.id);
+                    opt.textContent = g.name || ('Group ' + g.id);
+                    sel.appendChild(opt);
+                });
+                sel.value = pick;
+            } else {
+                sel.value = pick;
             }
             if (typeof applySelectedUserGroupToMemberForm === 'function') {
                 applySelectedUserGroupToMemberForm();
@@ -9612,7 +10281,6 @@ function _loadUserGroupsIntoMemberForm(preferredId) {
         })
         .catch(function () { /* non-fatal */ });
 }
-
 
 function openAddMember() {
     var show = (typeof showAppModal === 'function') ? showAppModal : (typeof showModalCompat === 'function' ? showModalCompat : function () {});
@@ -9647,6 +10315,11 @@ function cancelAddMemberEdit() {
     else if (typeof discardPendingNewMemberDraft === 'function') discardPendingNewMemberDraft();
     if (typeof _clearAddMemberForm === 'function') _clearAddMemberForm();
     goToPage(returnToManage ? 'manage-members' : 'user-profile');
+}
+
+function setMemberBiometricSkipLabel(label) {
+    var btn = document.getElementById('member-biometric-skip-btn');
+    if (btn) btn.textContent = label || 'Skip for Now';
 }
 
 function _populateMemberBiometricSummary(member) {
@@ -9697,6 +10370,8 @@ function backToMemberAfterBiometric() {
 
 
 function applySelectedUserGroupToMemberForm() {
+    if (typeof _syncUserGroupPowerButtonSelection === 'function') _syncUserGroupPowerButtonSelection();
+
     var sel = document.getElementById('add-member-user-group');
     var panel = document.getElementById('add-member-permissions-panel');
     if (!sel || !sel.value) {
@@ -9799,6 +10474,9 @@ function saveNewMember() {
             username: username,
             role: role
         });
+        if (typeof setMemberBiometricSkipLabel === 'function') {
+            setMemberBiometricSkipLabel('Skip for Now');
+        }
         goToPage('member-biometric');
         return;
     }
@@ -10257,6 +10935,8 @@ function _clearAddMemberForm() {
     _setAddMemberPageMode(false, false);
     var gsel = document.getElementById('add-member-user-group');
     if (gsel) gsel.value = '';
+    if (typeof _syncUserGroupPowerButtonSelection === 'function') _syncUserGroupPowerButtonSelection();
+    if (typeof applySelectedUserGroupToMemberForm === 'function') applySelectedUserGroupToMemberForm();
     _addMemberFeatureOverrides = { allow: [], deny: [] };
 }
 
@@ -10400,6 +11080,328 @@ function openDatePickerForEditDate() {
     }
 }
 
+// --- restored factory / IP configure handlers ---
+function _escapeIpConfigureText(value) {
+    return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+function _renderIpConfigureList(payload) {
+    var listEl = document.getElementById('ip-configure-list');
+    if (!listEl) return;
+    if (!payload || payload.ok === false) {
+        var errMsg = (payload && (payload.error || payload.message)) ? (payload.error || payload.message) : 'Could not load network information.';
+        listEl.innerHTML = '<div class="ip-configure-error">' + _escapeIpConfigureText(errMsg) + '</div>';
+        return;
+    }
+    var wlan = payload.wlan != null && payload.wlan !== '' ? String(payload.wlan) : null;
+    var lan = payload.lan != null && payload.lan !== '' ? String(payload.lan) : null;
+    if (!wlan && !lan) {
+        listEl.innerHTML = '<div class="ip-configure-empty">No IP address found. Check that this device is connected to the LAN or WLAN.</div>';
+        return;
+    }
+    var rows = [
+        { label: 'WLAN', address: wlan || '—' },
+        { label: 'LAN', address: lan || '—' }
+    ];
+    var html = '';
+    rows.forEach(function (row) {
+        html += '<div class="ip-configure-row">' +
+            '<span class="ip-configure-iface">' + _escapeIpConfigureText(row.label) + '</span>' +
+            '<span class="ip-configure-address">' + _escapeIpConfigureText(row.address) + '</span>' +
+            '</div>';
+    });
+    listEl.innerHTML = html;
+}
+
+function refreshIpConfigureAddresses() {
+    var listEl = document.getElementById('ip-configure-list');
+    var refreshBtn = document.querySelector('.btn-refresh-ip-configure');
+    if (listEl) {
+        listEl.innerHTML = '<div class="ip-configure-loading">Loading addresses…</div>';
+    }
+    if (refreshBtn) refreshBtn.disabled = true;
+    fetch((API_BASE || '') + '/api/system/network-addresses')
+        .then(function (res) {
+            return res.json().catch(function () { return { ok: false, error: 'Invalid response from server.' }; })
+                .then(function (data) {
+                    if (!res.ok && data && !data.error) {
+                        data.ok = false;
+                        data.error = data.error || ('Request failed (' + res.status + ').');
+                    }
+                    return data;
+                });
+        })
+        .then(function (data) {
+            _renderIpConfigureList(data);
+        })
+        .catch(function () {
+            _renderIpConfigureList({ ok: false, error: 'Could not reach the device network service.' });
+        })
+        .finally(function () {
+            if (refreshBtn) refreshBtn.disabled = false;
+        });
+}
+
+function updateLoginFactorySettingsDisplay(settings) {
+    var s = settings || {};
+    var model = s.modelNo && String(s.modelNo).trim() ? String(s.modelNo).trim() : '';
+    var serial = s.serialNo && String(s.serialNo).trim() ? String(s.serialNo).trim() : '';
+    var company = s.companyName && String(s.companyName).trim() ? String(s.companyName).trim() : '';
+
+    var modelEl = document.getElementById('login-footer-model-no');
+    var serialEl = document.getElementById('login-footer-serial-no');
+    var footerInfo = document.getElementById('login-footer-info');
+    if (modelEl) modelEl.textContent = model || '—';
+    if (serialEl) serialEl.textContent = serial || '—';
+
+    var show = !!(model || serial || company);
+    if (footerInfo) footerInfo.style.display = show ? 'block' : 'none';
+}
+
+function loadLoginFactorySettingsDisplay() {
+    apiRequest(API_BASE + '/api/data/factory-settings').then(function (result) {
+        var settings = (result && result.settings) ? result.settings : (result || {});
+        updateLoginFactorySettingsDisplay(settings);
+        try { localStorage.setItem('factorySettings', JSON.stringify(settings)); } catch (e) {}
+    }).catch(function () {
+        try {
+            var stored = localStorage.getItem('factorySettings');
+            var settings = stored ? JSON.parse(stored) : {};
+            updateLoginFactorySettingsDisplay(settings);
+        } catch (e) {
+            updateLoginFactorySettingsDisplay({});
+        }
+    });
+}
+
+function initFactorySettings() {
+    var screen = document.getElementById('page-factory-settings');
+    if (!screen) return;
+    apiRequest(API_BASE + '/api/data/factory-settings').then(function (result) {
+        var settings = (result && result.settings) ? result.settings : (result || {});
+        setFactorySettingsForm(settings);
+        applyFactoryAutoLogoutSetting(settings);
+        updateLoginFactorySettingsDisplay(settings);
+        try { localStorage.setItem('factorySettings', JSON.stringify(settings)); } catch (e) {}
+    }).catch(function () {
+        var stored = null;
+        try { stored = localStorage.getItem('factorySettings'); } catch (e) {}
+        var settings = stored ? JSON.parse(stored) : {};
+        setFactorySettingsForm(settings);
+        applyFactoryAutoLogoutSetting(settings);
+        updateLoginFactorySettingsDisplay(settings);
+    });
+}
+
+function setFactorySettingsForm(settings) {
+    var idMap = [
+        ['factory-company-name', 'companyName'],
+        ['factory-company-location', 'companyLocation'],
+        ['factory-serial-no', 'serialNo'],
+        ['factory-model-no', 'modelNo'],
+        ['factory-instrument-id', 'instrumentId'],
+        ['factory-installation-date', 'installationDate'],
+        ['factory-firmware', null],
+        ['factory-installed-by', 'installedBy'],
+        ['factory-max-recipes', 'maxRecipes'],
+        ['factory-max-users', 'maxUsers'],
+        ['factory-max-admins', 'maxAdmins'],
+        ['factory-max-supervisors', 'maxSupervisors'],
+        ['factory-password-reset-days', 'passwordResetPeriodDays'],
+        ['factory-auto-logout-minutes', 'autoLogoutMinutes']
+    ];
+    idMap.forEach(function (pair) {
+        var el = document.getElementById(pair[0]);
+        if (!el) return;
+        if (pair[1] === null) {
+            if (pair[0] === 'factory-firmware') el.value = 'RD-TDT v1.0.0';
+            return;
+        }
+        var val = settings[pair[1]];
+        if (pair[1] === 'maxRecipes') el.value = String(val || 150);
+        else if (pair[1] === 'maxUsers') el.value = String(val || 10);
+        else if (pair[1] === 'maxAdmins') el.value = String(val || 2);
+        else if (pair[1] === 'maxSupervisors') el.value = String(val || 3);
+        else if (pair[1] === 'passwordResetPeriodDays') el.value = String(val != null ? val : 30);
+        else if (pair[1] === 'autoLogoutMinutes') el.value = String(val != null ? val : 0);
+        else el.value = val || '';
+    });
+    var biometricEl = document.getElementById('factory-biometric-enabled');
+    var biometricEnabled = normalizeBiometricEnabled(settings.biometricEnabled);
+    if (biometricEl) biometricEl.value = biometricEnabled ? 'enabled' : 'disabled';
+    applyBiometricSetting(biometricEnabled);
+    updateLoginFactorySettingsDisplay(settings);
+}
+
+function saveFactorySettings() {
+    if (typeof canPerformAction === 'function' && typeof getCurrentRole === 'function') {
+        var role = getCurrentRole();
+        if (!canPerformAction(role, 'factory-settings', 'save')) {
+            showAppModal('You do not have permission to save factory settings.', 'Permission');
+            return;
+        }
+    }
+    var companyNameEl = document.getElementById('factory-company-name');
+    var companyLocationEl = document.getElementById('factory-company-location');
+    var serialNoEl = document.getElementById('factory-serial-no');
+    var modelNoEl = document.getElementById('factory-model-no');
+    var instrumentIdEl = document.getElementById('factory-instrument-id');
+    var installationDateEl = document.getElementById('factory-installation-date');
+    var installedByEl = document.getElementById('factory-installed-by');
+    var maxRecipesEl = document.getElementById('factory-max-recipes');
+    var maxUsersEl = document.getElementById('factory-max-users');
+    var maxAdminsEl = document.getElementById('factory-max-admins');
+    var maxSupervisorsEl = document.getElementById('factory-max-supervisors');
+    var passwordResetDaysEl = document.getElementById('factory-password-reset-days');
+    var autoLogoutEl = document.getElementById('factory-auto-logout-minutes');
+    var biometricEnabledEl = document.getElementById('factory-biometric-enabled');
+
+    var companyName = companyNameEl && companyNameEl.value ? companyNameEl.value.trim() : '';
+    var companyLocation = companyLocationEl && companyLocationEl.value ? companyLocationEl.value.trim() : '';
+    if (!companyName || !companyLocation) {
+        showAppModal('Company Name and Company Location are required.', 'Factory Settings');
+        return;
+    }
+    var maxRecipes = Math.max(1, Math.min(999, parseInt(maxRecipesEl && maxRecipesEl.value ? maxRecipesEl.value : 150, 10)));
+    var maxUsers = Math.max(1, Math.min(999, parseInt(maxUsersEl && maxUsersEl.value ? maxUsersEl.value : 10, 10)));
+    var maxAdmins = Math.max(1, Math.min(99, parseInt(maxAdminsEl && maxAdminsEl.value ? maxAdminsEl.value : 2, 10)));
+    var maxSupervisors = Math.max(1, Math.min(99, parseInt(maxSupervisorsEl && maxSupervisorsEl.value ? maxSupervisorsEl.value : 3, 10)));
+    var passwordResetPeriodDays = Math.max(1, Math.min(3650, parseInt(passwordResetDaysEl && passwordResetDaysEl.value ? passwordResetDaysEl.value : 30, 10)));
+    var autoLogoutMinutes = Math.max(0, Math.min(10080, parseInt(autoLogoutEl && autoLogoutEl.value !== '' ? autoLogoutEl.value : '0', 10)));
+    if (isNaN(autoLogoutMinutes)) autoLogoutMinutes = 0;
+
+    var data = {
+        companyName: companyName,
+        companyLocation: companyLocation,
+        serialNo: serialNoEl && serialNoEl.value ? serialNoEl.value.trim() : '',
+        modelNo: modelNoEl && modelNoEl.value ? modelNoEl.value.trim() : '',
+        instrumentId: instrumentIdEl && instrumentIdEl.value ? instrumentIdEl.value.trim() : '',
+        installationDate: installationDateEl && installationDateEl.value ? installationDateEl.value : '',
+        firmware: 'RD-TDT v1.0.0',
+        installedBy: installedByEl && installedByEl.value ? installedByEl.value.trim() : '',
+        maxRecipes: maxRecipes,
+        maxUsers: maxUsers,
+        maxAdmins: maxAdmins,
+        maxSupervisors: maxSupervisors,
+        passwordResetPeriodDays: passwordResetPeriodDays,
+        autoLogoutMinutes: autoLogoutMinutes,
+        biometricEnabled: normalizeBiometricEnabled(biometricEnabledEl ? biometricEnabledEl.value : true)
+    };
+    showConfirmModal('Save factory settings?', 'Factory Settings').then(function (ok) {
+        if (!ok) return;
+        apiRequest(API_BASE + '/api/data/factory-settings', { method: 'POST', body: data }).then(function () {
+            try { localStorage.setItem('factorySettings', JSON.stringify(data)); } catch (e) {}
+            applyBiometricSetting(data.biometricEnabled);
+            applyFactoryAutoLogoutSetting(data);
+            updateLoginFactorySettingsDisplay(data);
+            showAppModal('Factory settings saved successfully.', 'Factory Settings');
+        }).catch(function (err) {
+            try { localStorage.setItem('factorySettings', JSON.stringify(data)); } catch (e) {}
+            applyBiometricSetting(data.biometricEnabled);
+            applyFactoryAutoLogoutSetting(data);
+            updateLoginFactorySettingsDisplay(data);
+            showAppModal('Factory settings saved locally.', 'Factory Settings');
+        });
+    });
+}
+
+function clearClientStateAfterFactoryReset() {
+    window.currentUser = null;
+    if (typeof currentUser !== 'undefined') currentUser = null;
+    try {
+        localStorage.removeItem('currentUser');
+        localStorage.removeItem('disabledRecipes');
+    } catch (e) {}
+    validationCompletion = { usp: false };
+    validationSessionResults = { usp: null };
+    if (typeof clearReportApprovalGate === 'function') clearReportApprovalGate();
+}
+
+function showFactoryResetConfirm() {
+    showConfirmModal(
+        'Are you sure you want to factory reset? This will permanently delete all reports, recipes, users, audit trails, and fingerprint enrollments. Factory settings (company/model/serial) are kept. This cannot be undone.',
+        'Factory Reset'
+    ).then(function (ok) {
+        if (!ok) return;
+        apiRequest((API_BASE || '') + '/api/data/factory-reset', { method: 'POST', body: {} })
+            .then(function (result) {
+                clearClientStateAfterFactoryReset();
+                var msg = 'Factory reset completed. All reports, recipes, users, and audit trails have been erased.';
+                if (result && result.auditRowsRemaining > 0) {
+                    msg += ' Warning: some audit rows could not be removed.';
+                }
+                if (result && result.biometricTemplatesCleared === false) {
+                    msg += ' Warning: fingerprint templates may still be present on the sensor.';
+                    if (result.biometricError) {
+                        msg += ' ' + result.biometricError;
+                    }
+                }
+                showAppModal(msg, 'Factory Reset');
+                if (typeof showLoginScreen === 'function') showLoginScreen();
+            })
+            .catch(function (err) {
+                var msg = (err && err.message) ? err.message : 'Factory reset failed.';
+                showAppModal(msg, 'Factory Reset');
+            });
+    });
+}
+
+function saveUserProfile() {
+    var fullNameEl = document.getElementById('profile-fullname');
+    var newName = fullNameEl ? (fullNameEl.value || '').trim() : '';
+
+    var user = (typeof window.currentUser !== 'undefined' && window.currentUser) ? window.currentUser : (typeof currentUser !== 'undefined' && currentUser) ? currentUser : null;
+    if (!user) {
+        if (typeof showAppModal === 'function') showAppModal('No user logged in.', 'User Profile');
+        return;
+    }
+
+    var memberId = user.id;
+    var isFactory = (memberId === 0 || memberId === undefined || memberId === null);
+
+    function updateLocalName(name) {
+        if (window.currentUser) window.currentUser.name = name;
+        if (typeof currentUser !== 'undefined') { currentUser = currentUser || {}; currentUser.name = name; }
+        try { localStorage.setItem('currentUser', JSON.stringify(window.currentUser || currentUser)); } catch (e) {}
+        var displayEl = document.getElementById('profile-name-display');
+        if (displayEl) displayEl.textContent = name || '---';
+    }
+
+    if (isFactory) {
+        updateLocalName(newName || user.name || user.username || 'Factory');
+        if (typeof showAppModal === 'function') showAppModal('Profile updated.', 'User Profile');
+        return;
+    }
+
+    if (!newName) {
+        if (typeof showAppModal === 'function') {
+            showAppModal('Enter a new full name to save. Use Edit Password to change your password.', 'User Profile');
+        }
+        return;
+    }
+
+    var payload = { name: newName };
+
+    apiRequest(API_BASE + '/api/data/auth/profile', {
+        method: 'PUT',
+        body: payload
+    })
+        .then(function (result) {
+            var updated = (result && result.member) ? result.member : result;
+            var nameToSet = (updated && updated.name) ? updated.name : newName;
+            updateLocalName(nameToSet || newName || (user.name || user.username));
+            if (typeof showAppModal === 'function') showAppModal('Profile updated.', 'User Profile');
+        })
+        .catch(function (err) {
+            var msg = (err && err.message) ? err.message : 'Failed to update profile.';
+            if (typeof showAppModal === 'function') showAppModal(msg, 'User Profile');
+        });
+}
+
 function applyDateTime() {
     var dateVal = (document.getElementById('edit-date').value || '').trim();
     var timeVal = (document.getElementById('edit-time').value || '').trim();
@@ -10492,6 +11494,13 @@ function attachKeyboardToInputs() {
     });
 }
 
+function _attachAllKeyboardHandlers(root) {
+    attachKeyboardToInputs();
+    if (typeof attachInputFocusHandlers === 'function') {
+        attachInputFocusHandlers(root || document);
+    }
+}
+
 function bindTestRunDecimalInputs() {
     document.querySelectorAll('input[data-decimal-input="true"], input.decimal-input').forEach(function (input) {
         if (!input || input._decimalInputBound) return;
@@ -10574,6 +11583,25 @@ function initKioskShellAfterLoad() {
     });
     if (typeof applyRecipeModeToFields === 'function') applyRecipeModeToFields();
     if (typeof applyQuickRecipeModeToFields === 'function') applyQuickRecipeModeToFields();
+}
+
+// --- procedure modal handlers ---
+var _procedureCallback = null;
+
+function closeProcedureModal() {
+    if (typeof _procedureCallback !== 'undefined') {
+        _procedureCallback = null;
+    } else {
+        window._procedureCallback = null;
+    }
+    var modal = document.getElementById('procedure-modal');
+    if (modal) modal.style.display = 'none';
+}
+
+function confirmProcedureModal() {
+    var cb = (typeof _procedureCallback !== 'undefined') ? _procedureCallback : window._procedureCallback;
+    if (typeof cb === 'function') cb();
+    closeProcedureModal();
 }
 
 document.addEventListener('DOMContentLoaded', function () {

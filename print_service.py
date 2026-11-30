@@ -27,6 +27,7 @@ try:
         format_duration_hhmmss,
         test_duration_seconds,
         _format_derived_number,
+        _test_method_label,
     )
 except ImportError:
     def build_test_report_derived(td, recipe=None, report_id=None):
@@ -58,13 +59,16 @@ except ImportError:
                 pass
         return None
 
+    def _test_method_label(recipe=None, td=None, test_type=None):
+        return "USP"
+
 A4_CANDIDATES = ["/dev/ttyAMA4", "/dev/ttyUSB0", "/dev/ttyUSB1", "COM3", "COM4"]
 THERMAL_CANDIDATES = ["/dev/ttyAMA3", "/dev/ttyUSB0", "/dev/ttyUSB1", "COM3", "COM4"]
 THERMAL_WIDTH = 32
 THERMAL_LINE_CHUNK = 32
 A4_TEXT_WIDTH = 80
-# Blank lines after content so date/time and footer clear the cutter (avoid half-cut).
-THERMAL_POST_PRINT_FEED_LINES = 10
+# Blank lines after content so the last lines clear the tear bar (single feed at send only).
+THERMAL_POST_PRINT_FEED_LINES = 3
 
 _PRINTER_INIT_SEQ = b"\x1b\x40"
 _log = logging.getLogger(__name__)
@@ -459,6 +463,19 @@ def _normalize_pass_fail(value: Any) -> str:
     return s
 
 
+def _aborted_to_not_completed(value: Any) -> str:
+    """Report-facing label: never show 'Aborted' — use 'Not Completed'."""
+    s = "" if value is None else str(value).strip()
+    if not s:
+        return s
+    if s.lower() == "aborted":
+        return "Not Completed"
+    # Report titles / names often end with " (Aborted)".
+    if s.lower().endswith("(aborted)"):
+        return s[: -len("(Aborted)")] + "(Not Completed)"
+    return s
+
+
 def _effective_approval_result(report_data: Dict[str, Any], td: Dict[str, Any]) -> str:
     candidates = []
     if isinstance(report_data, dict):
@@ -594,9 +611,74 @@ def _effective_friability_step_count(td: Dict[str, Any]) -> int:
     return _effective_step_row_count(td)
 
 
-def _friability_step_row_values(td: Dict[str, Any], results: list, index: int) -> Dict[str, str]:
+def _acceptance_limit_display(tol: Any, row: Optional[Dict[str, Any]] = None) -> str:
+    if isinstance(row, dict):
+        raw = row.get("acceptanceLimitDisplay")
+        if raw not in (None, ""):
+            return str(raw)
+    if not isinstance(tol, dict):
+        return "N/A"
+    lower = tol.get("lower")
+    upper = tol.get("upper")
+    if lower in (None, "") and upper in (None, ""):
+        return "N/A"
+    pct = str(tol.get("plausibility") or "").strip().lower() == "percentage"
+
+    def _num(v: Any) -> str:
+        try:
+            f = float(v)
+            if pct:
+                return f"{f:.2f}"
+            if f == int(f):
+                return str(int(f))
+            return f"{f:.3f}".rstrip("0").rstrip(".")
+        except (TypeError, ValueError):
+            return str(v)
+
+    if pct:
+        if lower not in (None, "") and upper not in (None, ""):
+            return f"{_num(lower)}–{_num(upper)}%"
+        if upper not in (None, ""):
+            return f"NMT {_num(upper)}%"
+        return f"NLT {_num(lower)}%"
+    # Absolute grams — only include bounds that were set (other stays null).
+    if lower not in (None, "") and upper not in (None, ""):
+        return f"-{_num(lower)}GM / +{_num(upper)}GM"
+    if upper not in (None, ""):
+        return f"NMT +{_num(upper)}GM"
+    return f"NLT -{_num(lower)}GM"
+
+
+def _result_display_value(row: Dict[str, Any], td: Dict[str, Any], report_data: Optional[Dict[str, Any]] = None) -> str:
+    candidates = []
+    if isinstance(row, dict):
+        candidates.extend([row.get("resultText"), row.get("approvalPassFail"), row.get("tolerancePassFail")])
+    if isinstance(td, dict):
+        candidates.append(td.get("approvalPassFail"))
+    if isinstance(report_data, dict):
+        candidates.append(report_data.get("approvalPassFail"))
+    for value in candidates:
+        normalized = _normalize_pass_fail(value)
+        if normalized and normalized.lower() not in ("pending", "pending approval", "--", "n/a"):
+            # Mylan uses Passed/Failed
+            if normalized.lower() == "pass":
+                return "Passed"
+            if normalized.lower() == "fail":
+                return "Failed"
+            return _aborted_to_not_completed(normalized)
+    return "--"
+
+
+def _friability_step_row_values(
+    td: Dict[str, Any],
+    results: list,
+    index: int,
+    report_data: Optional[Dict[str, Any]] = None,
+) -> Dict[str, str]:
     r = results[index] if index < len(results) and isinstance(results[index], dict) else {}
     w1 = r.get("initialWeight")
+    if w1 in (None, ""):
+        w1 = td.get("initialWeight1") if index == 0 else td.get("initialWeight2")
     if w1 in (None, ""):
         w1 = td.get("initialWeight")
     w2 = r.get("finalWeight")
@@ -611,16 +693,33 @@ def _friability_step_row_values(td: Dict[str, Any], results: list, index: int) -
     trend = r.get("weightTrend")
     if trend in (None, ""):
         trend = td.get("weightTrend")
-    result = r.get("resultText")
-    if result in (None, "") or str(result).strip().lower() == "pending approval":
-        result = td.get("approvalPassFail") or "--"
+    drum = r.get("drumLabel") or f"Drum {index + 1}"
+    # Never LHS/RHS
+    drum_s = str(drum)
+    if "lhs" in drum_s.lower() or "rhs" in drum_s.lower():
+        drum_s = f"Drum {index + 1}"
+    recipe = {}
+    if isinstance(report_data, dict):
+        recipe = report_data.get("recipe") if isinstance(report_data.get("recipe"), dict) else {}
+    if not recipe and isinstance(td, dict):
+        recipe = td.get("recipe") if isinstance(td.get("recipe"), dict) else {}
+    tol = None
+    if isinstance(r, dict):
+        tol = r.get("friabilityTolerance")
+    if not isinstance(tol, dict):
+        tol = td.get("friabilityTolerance") if isinstance(td, dict) else None
+    if not isinstance(tol, dict):
+        tol = recipe.get("friabilityTolerance") if isinstance(recipe, dict) else None
     return {
+        "sr": f"{index + 1:02d}",
+        "drum": drum_s,
         "w1": _fmt_weight_val(w1),
         "w2": _fmt_weight_val(w2),
         "diff": _fmt_weight_val(diff),
         "friability": _fmt_friability_pct(fri),
         "trend": _cell_str(trend),
-        "result": _cell_str(result),
+        "accLim": _acceptance_limit_display(tol, r if isinstance(r, dict) else None),
+        "result": _result_display_value(r if isinstance(r, dict) else {}, td, report_data),
     }
 
 
@@ -1002,7 +1101,7 @@ def _validation_run_detail_pairs(run: Dict[str, Any]) -> list:
             pairs.append(("Elapsed", f"{int(dur)} s"))
         except (TypeError, ValueError):
             pass
-    pairs.append(("Status", _cell_str(run.get("status"))))
+    pairs.append(("Status", _aborted_to_not_completed(_cell_str(run.get("status")))))
     return pairs
 
 
@@ -1035,8 +1134,8 @@ def _validation_overall_status_label(td: Dict[str, Any], report_data: Dict[str, 
     if low == "fail":
         return "Fail"
     if low == "aborted":
-        return "Aborted"
-    return s or "--"
+        return "Not Completed"
+    return _aborted_to_not_completed(s) or "--"
 
 
 def _format_thermal_validation_runs_block(runs: list, width: int = THERMAL_WIDTH) -> list:
@@ -1065,7 +1164,7 @@ def _format_thermal_validation_runs_block(runs: list, width: int = THERMAL_WIDTH
         start = run.get("validationStartTime") or run.get("testStartTime")
         if start:
             lines.append(f"Start Time: {_format_ts_readable(start)}")
-        lines.append(f"Status: {_cell_str(run.get('status'))}")
+        lines.append(f"Status: {_aborted_to_not_completed(_cell_str(run.get('status')))}")
     lines.extend(["", _thermal_sep("-", w), ""])
     return lines
 
@@ -1148,11 +1247,12 @@ def _append_validation_report_details(
         lines.append("")
 
     if remarks not in (None, ""):
+        remarks_disp = _aborted_to_not_completed(remarks)
         if thermal:
-            lines.extend(["", "REMARKS:", str(remarks), ""])
+            lines.extend(["", "REMARKS:", str(remarks_disp), ""])
         else:
             lines.extend(["", "REMARKS", dash if dash else ""])
-            _append_two_column_pairs(lines, [("Remarks", _truncate_with_ellipsis(remarks, max(16, width - 20)))], width)
+            lines.append("Remarks: " + str(remarks_disp))
             lines.append("")
 
 
@@ -1249,20 +1349,443 @@ def _append_test_report_details(lines: list, td: Dict[str, Any], report_data: Di
         lines.extend(["", "TEST DATA: No test data recorded"])
 
     if remarks not in (None, ""):
+        remarks_disp = _aborted_to_not_completed(remarks)
         if thermal:
-            lines.extend(["", "REMARKS:", str(remarks), ""])
+            lines.extend(["", "REMARKS:", str(remarks_disp), ""])
         else:
             lines.extend(["", "REMARKS", dash if dash else ""])
-            _append_two_column_pairs(lines, [("Comments", _truncate_with_ellipsis(remarks, max(16, width - 20)))], width)
+            lines.append("Comments: " + str(remarks_disp))
             lines.append("")
 
 
-def _format_report_text(report_data: Dict[str, Any], width: int = A4_TEXT_WIDTH) -> str:
+def _printed_by_fields(printed_by: Any) -> tuple:
+    """Return (display_name, username) for Printed By block."""
+    if isinstance(printed_by, dict):
+        name = printed_by.get("name") or printed_by.get("displayName") or printed_by.get("username") or "--"
+        username = printed_by.get("username") or printed_by.get("userId") or "--"
+        return str(name or "--"), str(username or "--")
+    if printed_by not in (None, ""):
+        s = str(printed_by)
+        return s, s
+    return "--", "--"
+
+
+def _resolve_printed_by(printed_by: Any = None, report_data: Optional[Dict[str, Any]] = None) -> Any:
+    """Prefer explicit printed_by, then report payload, then live session user."""
+    candidates = [
+        printed_by,
+        (report_data or {}).get("printedBy") if isinstance(report_data, dict) else None,
+        (report_data or {}).get("printed_by") if isinstance(report_data, dict) else None,
+    ]
+    for cand in candidates:
+        name, username = _printed_by_fields(cand)
+        if name not in ("--", "") or username not in ("--", ""):
+            if isinstance(cand, dict):
+                return {
+                    "name": name,
+                    "username": username if username not in ("--", "") else name,
+                }
+            if cand not in (None, ""):
+                return {"name": name, "username": username}
+    try:
+        import data_service
+
+        cur = data_service.get_current_user() or {}
+        name = cur.get("name") or cur.get("username")
+        username = cur.get("username") or cur.get("name")
+        if name or username:
+            return {
+                "name": str(name or username or "--"),
+                "username": str(username or name or "--"),
+            }
+    except Exception:
+        pass
+    return printed_by
+
+
+def _rtc_date_time() -> tuple:
+    try:
+        import rtc_service
+
+        payload = rtc_service.get_device_wall_datetime_payload()
+        return str(payload.get("date") or "--"), str(payload.get("time") or "--")
+    except Exception:
+        now = datetime.now()
+        return now.strftime("%d/%m/%Y"), now.strftime("%H:%M:%S")
+
+
+def _completion_comment(report_data: Dict[str, Any], td: Dict[str, Any]) -> str:
+    remarks = report_data.get("approvalRemarks")
+    if remarks in (None, ""):
+        remarks = report_data.get("remarks")
+    if remarks in (None, "") and isinstance(td, dict):
+        remarks = td.get("remarks")
+    if remarks in (None, ""):
+        return "--"
+    return _aborted_to_not_completed(remarks) or "--"
+
+
+# Mylan doc trailer (exact production footer after Page No.)
+_MYLAN_REPORT_END_LINE = "----------------******************---------------"
+
+
+def _format_mylan_test_data_a4(
+    td: Dict[str, Any], report_data: Dict[str, Any], width: int = A4_TEXT_WIDTH
+) -> list:
+    """Fixed-width In-Process Test Data table matching Mylan doc columns (≤80)."""
+    results = td.get("stepResults") or []
+    row_count = _effective_friability_step_count(td)
+    # Mylan: Sr.No Drum W1(gm) W2(gm) Difference(gm) Percentage Friability Acceptance Limit(%) Results
+    # Two-space gutters between columns (still ≤80 for LX310).
+    col_gap = "  "
+    hdr = col_gap.join(
+        [
+            f"{'Sr':>2}",
+            f"{'Drum':<6}",
+            f"{'W1(gm)':>7}",
+            f"{'W2(gm)':>7}",
+            f"{'Diff(gm)':>8}",
+            f"{'%Friab':>7}",
+            f"{'AccLim(%)':<14}",
+            f"{'Results':<7}",
+        ]
+    )
+    lines = [hdr[:width], ("-" * min(width, len(hdr)))[:width]]
+    if row_count <= 0:
+        lines.append("No test data recorded"[:width])
+        return lines
+    for i in range(row_count):
+        row = _friability_step_row_values(td, results, i, report_data)
+        line = col_gap.join(
+            [
+                f"{row['sr']:>2}",
+                f"{row['drum']:<6}",
+                f"{row['w1']:>7}",
+                f"{row['w2']:>7}",
+                f"{row['diff']:>8}",
+                f"{row['friability']:>7}",
+                f"{row['accLim']:<14}",
+                f"{row['result']:<7}",
+            ]
+        )
+        lines.append(line[:width])
+    return lines
+
+
+def _format_mylan_test_data_thermal(
+    td: Dict[str, Any], report_data: Dict[str, Any], width: int = THERMAL_WIDTH
+) -> list:
+    """Same In-Process fields as A4 / Mylan doc, stacked for 32-col thermal."""
+    results = td.get("stepResults") or []
+    row_count = _effective_friability_step_count(td)
+    lines = ["In-Process Test Data:"]
+    if row_count <= 0:
+        lines.append("No test data")
+        return lines
+    for i in range(row_count):
+        row = _friability_step_row_values(td, results, i, report_data)
+        lines.extend(
+            [
+                f"Sr: {row['sr']}",
+                f"Drum: {row['drum']}",
+                f"W1(gm): {row['w1']}",
+                f"W2(gm): {row['w2']}",
+                f"Diff(gm): {row['diff']}",
+                f"%Friab: {row['friability']}",
+                f"AccLim(%): {row['accLim']}",
+                f"Results: {row['result']}",
+            ]
+        )
+        if i < row_count - 1:
+            lines.append("-" * width)
+    return lines
+
+
+def _format_friability_test_report(
+    report_data: Dict[str, Any],
+    width: int = A4_TEXT_WIDTH,
+    *,
+    printed_by: Any = None,
+    include_printed_timestamp: bool = True,
+    timestamp_kind: str = "printed",
+) -> str:
+    """
+    Mylan friability test report text.
+    A4/export/backup: width=80 (LX310). Thermal: width=32. Same fields both ways.
+    """
+    thermal = width < 70
+    sep = _thermal_sep("=", width) if thermal else ("=" * width)
+    td_raw = report_data.get("testData") or report_data
+    td = dict(td_raw) if isinstance(td_raw, dict) else {}
+    approval_result = _effective_approval_result(
+        report_data if isinstance(report_data, dict) else {}, td
+    )
+    if approval_result and not td.get("approvalPassFail"):
+        td["approvalPassFail"] = approval_result
+    if isinstance(report_data, dict) and approval_result and not report_data.get("approvalPassFail"):
+        report_data = dict(report_data)
+        report_data["approvalPassFail"] = approval_result
+    fs = report_data.get("factorySettings") or {}
+    recipe = report_data.get("recipe") or td.get("recipe") or {}
+    if not isinstance(recipe, dict):
+        recipe = {}
+    derived = report_data.get("reportDerived")
+    if not isinstance(derived, dict) or not derived:
+        derived = build_test_report_derived(td, recipe, report_data.get("id"))
+    test_method = derived.get("testMethod") or _test_method_label(recipe, td)
+
+    status_raw = str(td.get("status", "")).lower()
+    if status_raw == "aborted" or _is_power_interruption_report(
+        report_data if isinstance(report_data, dict) else {}, td
+    ):
+        status_label = "Not Completed"
+    elif status_raw == "completed":
+        status_label = "Completed"
+    elif status_raw:
+        status_label = _aborted_to_not_completed(status_raw.replace("_", " ").title())
+    else:
+        status_label = "Not Completed"
+
+    ts_start = td.get("testStartTime") or report_data.get("createdAt")
+    ts_end = (
+        td.get("testEndTime")
+        or report_data.get("completedAt")
+        or td.get("completedAt")
+        or report_data.get("createdAt")
+    )
+    start_date, start_time = _split_ts_date_and_time(ts_start)
+    end_date, end_time = _split_ts_date_and_time(ts_end)
+
+    batch_no = recipe.get("batchNumber") or td.get("batchNumber") or "N/A"
+    if batch_no in (None, "", "N/A"):
+        b1 = td.get("batchNumber1") or recipe.get("batchNumber1")
+        b2 = td.get("batchNumber2") or recipe.get("batchNumber2")
+        if b1 or b2:
+            batch_no = f"D1: {b1 or '--'}" + (f" | D2: {b2}" if b2 else "")
+    ar_no = td.get("arNumber") or recipe.get("arNumber") or "N/A"
+    if ar_no in (None, ""):
+        ar_no = "N/A"
+    product_code = recipe.get("productName") or td.get("productName") or "N/A"
+    rotation = derived.get("rotationCount")
+    if rotation in (None, "", "--"):
+        rotation = derived.get("targetRotations") or recipe.get("tabletCount") or "--"
+    rpm = derived.get("rpm", "--")
+    duration = derived.get("durationFormatted", "--")
+
+    operator_name = report_data.get("operatorName") or td.get("operatorName") or "--"
+    operator_id = (
+        report_data.get("operatorUsername")
+        or td.get("operatorUsername")
+        or td.get("employeeId")
+        or report_data.get("employeeId")
+        or "--"
+    )
+    approver_name = _strip_approver_role_label(report_data.get("approvedBy")) or "--"
+    approver_id = report_data.get("approvedByUsername") or "--"
+    resolved_printer = (
+        _resolve_printed_by(printed_by, report_data if isinstance(report_data, dict) else {})
+        if include_printed_timestamp
+        else (printed_by or (report_data.get("printedBy") if isinstance(report_data, dict) else None))
+    )
+    printer_name, printer_id = _printed_by_fields(resolved_printer)
+    if include_printed_timestamp:
+        pdate, ptime = _rtc_date_time()
+        # Never leave print/export stamps blank when we are stamping.
+        if not pdate or pdate == "--":
+            pdate = datetime.now().strftime("%d-%m-%Y")
+        if not ptime or ptime == "--":
+            ptime = datetime.now().strftime("%H:%M:%S")
+    else:
+        pdate, ptime = "--", "--"
+    comment = _completion_comment(report_data if isinstance(report_data, dict) else {}, td)
+    kind = str(timestamp_kind or "printed").strip().lower()
+    printed_date_label = "Exported Date" if kind == "exported" else "Printed Date"
+    printed_time_label = "Exported Time" if kind == "exported" else "Printed Time"
+
+    lines: list = []
+    title_company = "Raise lab Equipment".center(width)
+    title_report = "Friability Test Report".center(width)
+    if thermal:
+        # Same Mylan sections/fields as A4, reflowed to 32 cols.
+        lines.extend(
+            [
+                title_company,
+                title_report,
+                "",
+                sep,
+                "",
+                "General Information:",
+                "",
+                f"Company Name: {fs.get('companyName', 'N/A')}",
+                f"Model No.: {fs.get('modelNo', 'N/A')}",
+                f"Serial No.: {fs.get('serialNo', 'N/A')}",
+                f"Instrument ID.: {fs.get('instrumentId', 'N/A')}",
+                "",
+                sep,
+                "",
+                "Product and In-Process",
+                "Test Parameter Information:",
+                "",
+                f"Product: {product_code}",
+                f"Test Method: {test_method}",
+                f"Batch No.: {batch_no}",
+                f"AR No: {ar_no}",
+                f"Rotation: {rotation}",
+                f"RPM: {rpm}",
+                f"Duration: {duration}",
+                f"Test Start Date: {start_date}",
+                f"Test Start Time: {start_time}",
+                "",
+                sep,
+                "",
+            ]
+        )
+        lines.extend(_format_mylan_test_data_thermal(td, report_data, width))
+        user_block = [
+            "",
+            sep,
+            "",
+            "In-Process Test",
+            "Completion Details:",
+            "",
+            f"Completed Date: {end_date}",
+            f"Completed Time: {end_time}",
+            f"Test Status: {status_label}",
+            f"Comment: {comment}",
+            "",
+            sep,
+            "",
+            "User Details:",
+            "",
+            f"Username: {operator_name}",
+            f"User ID: {operator_id}",
+            f"Approved By: {approver_name}",
+            f"User ID: {approver_id}",
+        ]
+        if include_printed_timestamp:
+            user_block.extend(
+                [
+                    f"Printed By: {printer_name}",
+                    f"User ID: {printer_id}",
+                    f"{printed_date_label}: {pdate}",
+                    f"{printed_time_label}: {ptime}",
+                ]
+            )
+        user_block.extend(
+            [
+                "",
+                "Page No. 1 of 1",
+                _MYLAN_REPORT_END_LINE[:width],
+            ]
+        )
+        lines.extend(user_block)
+        flat: list = []
+        for line in lines:
+            flat.extend(_fit_thermal_line(str(line), width))
+        # Keep single intentional blank lines between sections.
+        return "\n".join(_compact_thermal_lines(flat, width))
+
+    # A4 / LX310 80-col — Mylan Ltd Test Report for Friability Test In-Process Check
+    lines.extend(
+        [
+            title_company,
+            title_report,
+            "",
+            sep,
+            "",
+            "General Information:",
+            "",
+        ]
+    )
+    _append_two_column_pairs(
+        lines,
+        [
+            ("Company Name", fs.get("companyName", "N/A")),
+            ("Instrument Model No.", fs.get("modelNo", "N/A")),
+            ("Instrument Serial No.", fs.get("serialNo", "N/A")),
+            ("Instrument ID.", fs.get("instrumentId", "N/A")),
+        ],
+        width,
+    )
+    lines.extend(["", sep, "", "Product and In-Process Test Parameter Information:", ""])
+    _append_two_column_pairs(
+        lines,
+        [
+            ("Product", product_code),
+            ("Test Method", test_method),
+            ("Batch No.", batch_no),
+            ("AR No", ar_no),
+            ("Rotation", rotation),
+            ("RPM", rpm),
+            ("Duration", duration),
+            ("Test Start Date", start_date),
+            ("Test Start Time", start_time),
+        ],
+        width,
+    )
+    lines.extend(["", sep, "", "In-Process Test Data:", ""])
+    lines.extend(_format_mylan_test_data_a4(td, report_data, width))
+    lines.extend(["", sep, "", "In-Process Test Completion Details:", ""])
+    _append_two_column_pairs(
+        lines,
+        [
+            ("Test Completed Date", end_date),
+            ("Test Completed Time", end_time),
+            ("Test Status", status_label),
+            ("Comment", comment),
+        ],
+        width,
+    )
+    lines.extend(["", sep, "", "User Details:", ""])
+    user_pairs = [
+        ("Username", operator_name),
+        ("User ID", operator_id),
+        ("Approved By", approver_name),
+        ("User ID", approver_id),
+    ]
+    if include_printed_timestamp:
+        user_pairs.extend(
+            [
+                ("Printed By", printer_name),
+                ("User ID", printer_id),
+                (printed_date_label, pdate),
+                (printed_time_label, ptime),
+            ]
+        )
+    _append_two_column_pairs(lines, user_pairs, width)
+    lines.append("")
+    lines.append("Page No. 1 of 1")
+    lines.append(_MYLAN_REPORT_END_LINE)
+    return "\n".join(_wrap_lines(lines, width))
+
+
+def _format_report_text(
+    report_data: Dict[str, Any],
+    width: int = A4_TEXT_WIDTH,
+    *,
+    printed_by: Any = None,
+    include_printed_timestamp: bool = True,
+    timestamp_kind: str = "printed",
+) -> str:
+    rtype = str((report_data or {}).get("type") or "test").strip().lower()
+    if rtype != "validation":
+        return _format_friability_test_report(
+            report_data if isinstance(report_data, dict) else {},
+            width=width,
+            printed_by=printed_by,
+            include_printed_timestamp=include_printed_timestamp,
+            timestamp_kind=timestamp_kind,
+        )
+
+    # Validation reports keep the prior layout.
     thermal = width < 70
     sep = _thermal_sep("=", width) if thermal else ("=" * width)
     sep_dash = _thermal_sep("-", width) if thermal else ("-" * width)
     td = report_data.get("testData") or report_data
-    approval_result = _effective_approval_result(report_data if isinstance(report_data, dict) else {}, td if isinstance(td, dict) else {})
+    approval_result = _effective_approval_result(
+        report_data if isinstance(report_data, dict) else {},
+        td if isinstance(td, dict) else {},
+    )
     if isinstance(td, dict) and approval_result:
         td = dict(td)
         td["approvalPassFail"] = approval_result
@@ -1272,18 +1795,16 @@ def _format_report_text(report_data: Dict[str, Any], width: int = A4_TEXT_WIDTH)
     fs = report_data.get("factorySettings") or {}
     last_validation_date = _format_display_date(fs.get("lastValidationDate", "N/A"))
     next_validation_date = _format_display_date(fs.get("nextValidationDate", "N/A"))
-    rtype = str(report_data.get("type") or "test").strip().lower()
-    title = "FRIABILITY VALIDATION REPORT" if rtype == "validation" else "FRIABILITY TEST REPORT"
+    title = "FRIABILITY VALIDATION REPORT"
     lines: list = []
     if thermal:
-        lines.extend([sep, "RAISE LAB EQUIPMENT", ""])
+        lines.extend(["", sep, "", "RAISE LAB EQUIPMENT", ""])
     else:
-        lines.extend([sep, "RAISE LAB EQUIPMENT".center(width), ""])
+        lines.extend(["", sep, "", "RAISE LAB EQUIPMENT".center(width), ""])
     lines.append(title if thermal else title.center(width))
-    if thermal:
-        lines.append("")
-    else:
-        lines.append(sep)
+    lines.append("")
+    if not thermal:
+        lines.extend([sep, ""])
     if thermal:
         lines.extend(
             [
@@ -1294,6 +1815,7 @@ def _format_report_text(report_data: Dict[str, Any], width: int = A4_TEXT_WIDTH)
                 f"Instrument ID: {fs.get('instrumentId', 'N/A')}",
                 f"Last Val: {last_validation_date}",
                 f"Next Val Due: {next_validation_date}",
+                "",
             ]
         )
     else:
@@ -1310,88 +1832,17 @@ def _format_report_text(report_data: Dict[str, Any], width: int = A4_TEXT_WIDTH)
             ],
             width,
         )
-    if not thermal:
         lines.append("")
-    if rtype == "validation":
-        _append_validation_report_details(lines, td if isinstance(td, dict) else {}, report_data, width, thermal)
-    else:
-        recipe = report_data.get("recipe") or td.get("recipe") or td
-        if not isinstance(recipe, dict):
-            recipe = {}
-        status_raw = str(td.get("status", "")).lower() if isinstance(td, dict) else ""
-        if status_raw == "aborted" or _is_power_interruption_report(
-            report_data if isinstance(report_data, dict) else {},
-            td if isinstance(td, dict) else {},
-        ):
-            status_label = "Aborted"
-        else:
-            status_label = "Completed" if status_raw == "completed" else (status_raw.title() if status_raw else "--")
-        derived = report_data.get("reportDerived")
-        if not isinstance(derived, dict) or not derived:
-            derived = build_test_report_derived(
-                td if isinstance(td, dict) else {}, recipe, report_data.get("id")
-            )
-        ts_start = td.get("testStartTime") or report_data.get("createdAt")
-        ts_end = (
-            td.get("testEndTime")
-            or report_data.get("completedAt")
-            or td.get("completedAt")
-            or report_data.get("createdAt")
-        )
-        start_date, start_time = _split_ts_date_and_time(ts_start)
-        end_date, end_time = _split_ts_date_and_time(ts_end)
-        batch_no = recipe.get("batchNumber") or td.get("batchNumber") or "N/A"
-        if batch_no in (None, "", "N/A"):
-            b1 = td.get("batchNumber1") or recipe.get("batchNumber1")
-            b2 = td.get("batchNumber2") or recipe.get("batchNumber2")
-            if b1 or b2:
-                batch_no = f"D1: {b1 or '--'}" + (f" | D2: {b2}" if b2 else "")
-        if thermal:
-            info_lines = [
-                sep,
-                "TEST INFORMATION",
-                f"Product: {recipe.get('productName', td.get('productName', 'N/A'))}",
-                f"Batch No: {batch_no}",
-                f"Test Type: {derived.get('testType', '--')}",
-                f"Test Method: {derived.get('testMethod', '--')}",
-                f"RPM: {derived.get('rpm', '--')}",
-                f"Rotations: {derived.get('rotationCount', '--')}",
-                f"Drums: {derived.get('drumCount', '--')}",
-                f"Duration: {derived.get('durationFormatted', '--')}",
-                f"Test Start Date: {start_date}",
-                f"Test Start Time: {start_time}",
-                f"Completed Date: {end_date}",
-                f"Completed Time: {end_time}",
-                f"Status: {status_label}",
-            ]
-            lines.extend(info_lines)
-        else:
-            lines.extend(["", "TEST INFORMATION", sep_dash])
-            info_pairs = [
-                ("Product", recipe.get("productName", td.get("productName", "N/A"))),
-                ("Batch No", batch_no),
-                ("Test Type", derived.get("testType", "--")),
-                ("Test Method", derived.get("testMethod", "--")),
-                ("RPM", derived.get("rpm", "--")),
-                ("Rotations", derived.get("rotationCount", "--")),
-                ("Drums", derived.get("drumCount", "--")),
-                ("Duration", derived.get("durationFormatted", "--")),
-                ("Test Start Date", start_date),
-                ("Test Start Time", start_time),
-                ("Completed Date", end_date),
-                ("Completed Time", end_time),
-                ("Status", status_label),
-            ]
-            _append_two_column_pairs(lines, info_pairs, width)
-        _append_test_report_details(lines, td if isinstance(td, dict) else {}, report_data, width, thermal)
-    if thermal:
-        lines.extend(["", "APPROVAL"])
+    _append_validation_report_details(
+        lines, td if isinstance(td, dict) else {}, report_data, width, thermal
+    )
     approval_pairs = _approval_result_pairs(
         report_data if isinstance(report_data, dict) else {},
         td if isinstance(td, dict) else {},
-        rtype,
+        "validation",
     )
     if thermal:
+        lines.extend(["", "APPROVAL", ""])
         lines.extend(
             [
                 f"Operated by: {report_data.get('operatorName') or td.get('operatorName', '--')}",
@@ -1410,13 +1861,15 @@ def _format_report_text(report_data: Dict[str, Any], width: int = A4_TEXT_WIDTH)
             ]
         )
     else:
-        lines.extend(["", "APPROVAL", sep_dash])
+        lines.extend(["", "APPROVAL", "", sep_dash, ""])
         _append_two_column_pairs(
             lines,
             [
                 ("Operated by", report_data.get("operatorName") or td.get("operatorName", "--")),
                 ("Employee ID", td.get("employeeId", "--")),
-            ] + approval_pairs + [
+            ]
+            + approval_pairs
+            + [
                 ("Approved By", _strip_approver_role_label(report_data.get("approvedBy"))),
                 ("Approver ID", report_data.get("approvedByUsername", "--")),
                 ("Approved At", _format_ts_readable(report_data.get("approvedAt"))),
@@ -1424,7 +1877,7 @@ def _format_report_text(report_data: Dict[str, Any], width: int = A4_TEXT_WIDTH)
             width,
         )
     if thermal:
-        lines.extend([sep, ""])
+        lines.extend(["", sep, ""])
         flat: list = []
         for line in lines:
             flat.extend(_fit_thermal_line(line, width))
@@ -1433,14 +1886,59 @@ def _format_report_text(report_data: Dict[str, Any], width: int = A4_TEXT_WIDTH)
     return "\n".join(_wrap_lines(lines, width))
 
 
+# Section / title lines bolded in preview HTML and PDF (plain printers stay text).
+_A4_BOLD_HEADING_LINES = frozenset(
+    {
+        "Raise lab Equipment",
+        "Friability Test Report",
+        "FRIABILITY VALIDATION REPORT",
+        "RAISE LAB EQUIPMENT",
+        "General Information:",
+        "Product and In-Process Test Parameter Information:",
+        "Product and In-Process",
+        "Test Parameter Information:",
+        "In-Process Test Data:",
+        "In-Process Test",
+        "Completion Details:",
+        "In-Process Test Completion Details:",
+        "User Details:",
+        "APPROVAL",
+    }
+)
+
+
+def a4_text_to_html_with_bold_headings(text: str) -> str:
+    """Escape report text and wrap known title/section lines in <strong>."""
+    import html as _html
+
+    out: list = []
+    for raw in str(text or "").split("\n"):
+        stripped = raw.strip()
+        esc = _html.escape(raw)
+        if stripped in _A4_BOLD_HEADING_LINES:
+            out.append(f"<strong>{esc}</strong>")
+        else:
+            out.append(esc)
+    return "\n".join(out)
+
+
 def format_for_a4_printer(
     report_data: Dict[str, Any],
     *,
     include_printed_timestamp: bool = True,
     timestamp_kind: str = "printed",
+    printed_by: Any = None,
 ) -> str:
-    text = _format_report_text(report_data, width=A4_TEXT_WIDTH).rstrip("\n")
-    if not include_printed_timestamp:
+    rtype = str((report_data or {}).get("type") or "test").strip().lower()
+    text = _format_report_text(
+        report_data,
+        width=A4_TEXT_WIDTH,
+        printed_by=printed_by,
+        include_printed_timestamp=include_printed_timestamp,
+        timestamp_kind=timestamp_kind,
+    ).rstrip("\n")
+    # Test reports embed Printed/Exported Date-Time in User Details.
+    if rtype != "validation" or not include_printed_timestamp:
         return text
     footer = "\n".join(_report_timestamp_footer_lines(timestamp_kind))
     return text + "\n\n" + footer
@@ -1448,16 +1946,7 @@ def format_for_a4_printer(
 
 def _report_timestamp_footer_lines(kind: str = "printed") -> list:
     """Date/time footer from device RTC. kind: 'printed' | 'exported'."""
-    try:
-        import rtc_service
-
-        payload = rtc_service.get_device_wall_datetime_payload()
-        pdate = payload.get("date") or "--"
-        ptime = payload.get("time") or "--"
-    except Exception:
-        now = datetime.now()
-        pdate = now.strftime("%d/%m/%Y")
-        ptime = now.strftime("%H:%M:%S")
+    pdate, ptime = _rtc_date_time()
     label = "Exported" if str(kind or "").strip().lower() == "exported" else "Printed"
     return ["", f"{label} Date: {pdate}", f"{label} Time: {ptime}"]
 
@@ -1467,24 +1956,43 @@ def _thermal_printed_timestamp_lines() -> list:
     return _report_timestamp_footer_lines("printed")
 
 
-def _thermal_trailing_feed() -> str:
-    return "\n" * THERMAL_POST_PRINT_FEED_LINES
-
-
 def format_for_thermal_printer(
-    report_data: Dict[str, Any], *, timestamp_kind: str = "printed"
+    report_data: Dict[str, Any],
+    *,
+    timestamp_kind: str = "printed",
+    printed_by: Any = None,
+    include_printed_timestamp: bool = True,
 ) -> str:
-    text = _format_report_text(report_data, width=THERMAL_WIDTH).rstrip("\n")
+    rtype = str((report_data or {}).get("type") or "test").strip().lower()
+    text = _format_report_text(
+        report_data,
+        width=THERMAL_WIDTH,
+        printed_by=printed_by,
+        include_printed_timestamp=include_printed_timestamp,
+        timestamp_kind=timestamp_kind,
+    ).rstrip("\n")
+    if rtype != "validation":
+        return text
     footer = "\n".join(_report_timestamp_footer_lines(timestamp_kind))
-    return text + "\n\n" + footer + _thermal_trailing_feed()
+    return text + "\n\n" + footer
 
 
-def format_for_export(report_data: Dict[str, Any], *, thermal: bool = False) -> str:
+def format_for_export(
+    report_data: Dict[str, Any],
+    *,
+    thermal: bool = False,
+    printed_by: Any = None,
+) -> str:
     """A4/thermal text with Exported Date/Time at the end (for USB/file export)."""
     if thermal:
-        return format_for_thermal_printer(report_data, timestamp_kind="exported")
+        return format_for_thermal_printer(
+            report_data, timestamp_kind="exported", printed_by=printed_by
+        )
     return format_for_a4_printer(
-        report_data, include_printed_timestamp=True, timestamp_kind="exported"
+        report_data,
+        include_printed_timestamp=True,
+        timestamp_kind="exported",
+        printed_by=printed_by,
     )
 
 
@@ -1494,8 +2002,10 @@ def save_report_text_files(report_data: Dict[str, Any], report_id: int, reports_
     try:
         reports_dir = pathlib.Path(reports_dir)
         reports_dir.mkdir(parents=True, exist_ok=True)
-        # Stored text matches preview: no Printed/Exported stamp (stamped at live print/export).
-        text_48 = _format_report_text(report_data, width=THERMAL_WIDTH).rstrip("\n") + _thermal_trailing_feed()
+        # Stored text matches preview: no live Printed/Exported stamp (stamped at print/export).
+        text_48 = format_for_thermal_printer(
+            report_data, include_printed_timestamp=False
+        )
         text_80 = format_for_a4_printer(report_data, include_printed_timestamp=False).rstrip() + "\r\n\x0c"
         (reports_dir / f"report_{report_id}_a4.txt").write_text(text_80, encoding="utf-8")
         (reports_dir / f"report_{report_id}_thermal.txt").write_text(text_48, encoding="utf-8")
@@ -1542,7 +2052,12 @@ def print_report_from_file(txt_path: pathlib.Path, port: str, baud: int, printer
         return {"success": False, "error": str(e), "port": port}
 
 
-def print_a4_report(report_data: Dict[str, Any], printer_port: Optional[str] = None) -> Dict[str, Any]:
+def print_a4_report(
+    report_data: Dict[str, Any],
+    printer_port: Optional[str] = None,
+    *,
+    printed_by: Any = None,
+) -> Dict[str, Any]:
     port = printer_port or _a4_port
     baud = _a4_baud
     if not serial:
@@ -1550,7 +2065,13 @@ def print_a4_report(report_data: Dict[str, Any], printer_port: Optional[str] = N
     if not _port_exists(port):
         return {"success": False, "error": f"A4 printer port not found: {port}", "port": port}
     try:
-        text = format_for_a4_printer(report_data).rstrip() + "\r\n\x0c"
+        pb = _resolve_printed_by(printed_by, report_data if isinstance(report_data, dict) else {})
+        text = format_for_a4_printer(
+            report_data,
+            include_printed_timestamp=True,
+            timestamp_kind="printed",
+            printed_by=pb,
+        ).rstrip() + "\r\n\x0c"
         ser = _open_a4_serial(port, baud)
         try:
             ser.reset_output_buffer()
@@ -1565,7 +2086,12 @@ def print_a4_report(report_data: Dict[str, Any], printer_port: Optional[str] = N
         return {"success": False, "error": str(e), "port": port}
 
 
-def print_thermal_report(report_data: Dict[str, Any], printer_port: Optional[str] = None) -> Dict[str, Any]:
+def print_thermal_report(
+    report_data: Dict[str, Any],
+    printer_port: Optional[str] = None,
+    *,
+    printed_by: Any = None,
+) -> Dict[str, Any]:
     port = printer_port or _thermal_port
     baud = _thermal_baud
     if not serial:
@@ -1575,7 +2101,13 @@ def print_thermal_report(report_data: Dict[str, Any], printer_port: Optional[str
     except FileNotFoundError as e:
         return {"success": False, "error": f"Thermal printer port not found: {e.filename or port}", "port": port}
     try:
-        text = format_for_thermal_printer(report_data)
+        pb = _resolve_printed_by(printed_by, report_data if isinstance(report_data, dict) else {})
+        text = format_for_thermal_printer(
+            report_data,
+            include_printed_timestamp=True,
+            timestamp_kind="printed",
+            printed_by=pb,
+        )
         ser = serial.Serial(port=port, baudrate=baud, timeout=2.0)
         try:
             _send_printer_init(ser)
@@ -1653,7 +2185,7 @@ def _append_recipe_detail_lines(lines: list, recipe: Dict[str, Any], thermal: bo
     rotations = _recipe_rotations(recipe)
     drum_count = recipe.get("drumCount")
 
-    lines.append(f"Recipe Name: {name}")
+    lines.append(f"Product: {name}")
     if batch not in (None, ""):
         lines.append(f"Batch No: {batch}")
     lines.append(f"Mode: {_recipe_mode_label(recipe)}")
@@ -1744,7 +2276,7 @@ def print_recipe_thermal(recipe_data: Dict[str, Any], printer_port: Optional[str
     try:
         text = _format_recipe_text(recipe_data, width=THERMAL_WIDTH).rstrip("\n")
         footer = "\n".join(_thermal_printed_timestamp_lines())
-        text = text + "\n\n" + footer + _thermal_trailing_feed()
+        text = text + "\n\n" + footer
         ser = serial.Serial(port=port, baudrate=baud, timeout=2.0)
         try:
             _send_printer_init(ser)

@@ -2706,7 +2706,7 @@ function goBack() {
         return;
     } else if (pageId === 'page-validate-type-select' || pageId === 'page-validate') {
         if (isValidationPartiallyCompleted() && !isValidationFullyCompleted()) {
-            showAppModal('Complete both USP 1 and USP 2 validation before exiting Validation.', 'Validation');
+            showAppModal('Complete the USP validation before exiting Validation.', 'Validation');
             return;
         }
         if (pageId === 'page-validate-type-select') {
@@ -6034,7 +6034,7 @@ function loadReports(filterType, opts) {
                 var row = document.createElement('tr');
                 var name = r.name;
                 if (!name && r.type === 'validation') {
-                    if (!name) name = 'Validation - ' + (r.validationSubtype === 'load' ? 'USP 2' : 'USP 1');
+                    if (!name) name = 'Validation - USP';
                 }
                 if (!name) name = (r.recipe && r.recipe.productName) || 'Report ' + (r.id || (i + 1));
                 name = String(name).replace(/\bAborted\b/gi, 'Not Completed');

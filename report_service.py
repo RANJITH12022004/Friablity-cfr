@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-report_service.py - Tap Density report generation and context.
+report_service.py - Friability report generation and context.
 """
 
 import html as html_module
@@ -732,22 +732,34 @@ def get_report_preview_data(report: Dict[str, Any]) -> Dict[str, Any]:
         ),
     }
     if report.get("type") == "validation":
-        preview["validationSubtype"] = report.get("validationSubtype")
-        preview["usp"] = report.get("usp")
-        preview["tapsMin"] = report.get("tapsMin")
-        preview["dropHeight"] = report.get("dropHeight")
-        preview["expectedTapCount"] = report.get("expectedTapCount")
-        if preview["expectedTapCount"] in (None, ""):
-            preview["expectedTapCount"] = report.get("expectedRotationCount")
-        if preview["expectedTapCount"] in (None, "") and isinstance(td, dict):
-            preview["expectedTapCount"] = td.get("expectedTapCount") or td.get("expectedRotationCount")
-        preview["actualTapCount"] = report.get("actualTapCount")
-        if preview["actualTapCount"] in (None, ""):
-            preview["actualTapCount"] = report.get("actualRotationCount")
-        if preview["actualTapCount"] in (None, "") and isinstance(td, dict):
-            preview["actualTapCount"] = td.get("actualTapCount") or td.get("actualRotationCount")
-        preview["expectedRotationCount"] = report.get("expectedRotationCount") or preview.get("expectedTapCount")
-        preview["actualRotationCount"] = report.get("actualRotationCount") or preview.get("actualTapCount")
+        preview["validationSubtype"] = report.get("validationSubtype") or (
+            td.get("validationSubtype") if isinstance(td, dict) else None
+        ) or "usp"
+        usp_raw = report.get("usp") or (td.get("usp") if isinstance(td, dict) else None) or "USP"
+        usp_norm = str(usp_raw).strip().upper().replace("  ", " ")
+        # Never surface Tap Density "USP 1 & USP 2" on this tree.
+        if "USP 1" in usp_norm or "USP 2" in usp_norm or usp_norm in ("USP1", "USP2"):
+            preview["usp"] = "USP"
+        else:
+            preview["usp"] = usp_raw if usp_raw not in (None, "") else "USP"
+        preview["rpm"] = report.get("rpm")
+        if preview["rpm"] in (None, "") and isinstance(td, dict):
+            preview["rpm"] = td.get("rpm") or td.get("tapsMin")
+        if preview["rpm"] in (None, ""):
+            preview["rpm"] = report.get("tapsMin")
+        preview["expectedRotationCount"] = report.get("expectedRotationCount")
+        if preview["expectedRotationCount"] in (None, ""):
+            preview["expectedRotationCount"] = report.get("expectedTapCount")
+        if preview["expectedRotationCount"] in (None, "") and isinstance(td, dict):
+            preview["expectedRotationCount"] = td.get("expectedRotationCount") or td.get("expectedTapCount")
+        preview["actualRotationCount"] = report.get("actualRotationCount")
+        if preview["actualRotationCount"] in (None, ""):
+            preview["actualRotationCount"] = report.get("actualTapCount")
+        if preview["actualRotationCount"] in (None, "") and isinstance(td, dict):
+            preview["actualRotationCount"] = td.get("actualRotationCount") or td.get("actualTapCount")
+        # Keep aliases for older clients, but prefer rotation terminology.
+        preview["expectedTapCount"] = preview["expectedRotationCount"]
+        preview["actualTapCount"] = preview["actualRotationCount"]
         preview["validationStartTime"] = report.get("validationStartTime") or report.get("testStartTime")
         if preview["validationStartTime"] in (None, "") and isinstance(td, dict):
             preview["validationStartTime"] = td.get("validationStartTime") or td.get("testStartTime")
@@ -825,6 +837,7 @@ def _statistics_table_html(preview: Dict[str, Any], td: Dict[str, Any]) -> str:
 
 
 def _validation_details_table_html(preview: Dict[str, Any]) -> str:
+    """Friability validation details (RPM / rotations) — not tap-density Drop Height."""
     td = preview.get("testData") if isinstance(preview.get("testData"), dict) else preview
     runs = preview.get("validationRuns")
     if not runs and isinstance(td, dict):
@@ -834,108 +847,121 @@ def _validation_details_table_html(preview: Dict[str, Any]) -> str:
         for run in runs:
             if not isinstance(run, dict):
                 continue
-            usp = run.get("usp") or ("USP 2" if run.get("validationSubtype") == "load" else "USP 1")
+            usp_raw = str(run.get("usp") or "USP").strip()
+            usp_u = usp_raw.upper().replace("  ", " ")
+            usp = "USP" if (usp_u in ("USP1", "USP 1", "USP2", "USP 2") or "USP 1" in usp_u or "USP 2" in usp_u) else (usp_raw or "USP")
             date_str = _format_report_ts(run.get("completedAt") or preview.get("completedAt") or preview.get("createdAt"))
-            taps_min = run.get("tapsMin", "--")
-            drop_h = run.get("dropHeight", "--")
-            expected = run.get("expectedTapCount", "--")
+            rpm = run.get("rpm", run.get("tapsMin", "--"))
+            expected = run.get("expectedRotationCount", run.get("expectedTapCount", "--"))
             tol = run.get("expectedTolerance")
             expected_disp = (
                 "{} (+/- {})".format(expected, tol)
                 if tol is not None and expected not in (None, "", "--")
                 else expected
             )
-            actual = run.get("actualTapCount", "--")
+            actual = run.get("actualRotationCount", run.get("actualTapCount", "--"))
             status = run.get("status", "--")
             rows.append('<tr><th colspan="4" class="usp-hdr">{} validation</th></tr>'.format(_html_esc(usp)))
             rows.append('<tr><th>Date / Time</th><td colspan="3">{}</td></tr>'.format(_html_esc(date_str)))
             rows.append(
-                "<tr><th>USP</th><td>{}</td><th>Taps/Min</th><td>{}</td></tr>".format(
-                    _html_esc(usp), _html_esc(taps_min)
+                "<tr><th>USP</th><td>{}</td><th>RPM</th><td>{}</td></tr>".format(
+                    _html_esc(usp), _html_esc(rpm)
                 )
             )
             rows.append(
-                "<tr><th>Drop Height (mm)</th><td>{}</td><th>Status</th><td>{}</td></tr>".format(
-                    _html_esc(drop_h), _html_esc(status)
+                "<tr><th>Expected rotations</th><td>{}</td><th>Status</th><td>{}</td></tr>".format(
+                    _html_esc(expected_disp), _html_esc(status)
                 )
             )
             rows.append(
-                "<tr><th>Expected Tap Count</th><td>{}</td><th>Actual Tap Count</th><td>{}</td></tr>".format(
-                    _html_esc(expected_disp), _html_esc(actual)
+                "<tr><th>Actual rotations</th><td>{}</td><th></th><td></td></tr>".format(
+                    _html_esc(actual)
                 )
             )
     elif isinstance(td, dict):
         date_str = _format_report_ts(td.get("completedAt") or preview.get("completedAt") or preview.get("createdAt"))
         usp = td.get("usp") or preview.get("usp") or "--"
-        taps_min = td.get("tapsMin", preview.get("tapsMin", "--"))
-        drop_h = td.get("dropHeight", preview.get("dropHeight", "--"))
-        expected = td.get("expectedTapCount", preview.get("expectedTapCount", "--"))
+        rpm = td.get("rpm", preview.get("rpm", td.get("tapsMin", preview.get("tapsMin", "--"))))
+        expected = td.get("expectedRotationCount", preview.get("expectedRotationCount", td.get("expectedTapCount", preview.get("expectedTapCount", "--"))))
         tol = td.get("expectedTolerance", preview.get("expectedTolerance"))
         expected_disp = (
             "{} (+/- {})".format(expected, tol)
             if tol is not None and expected not in (None, "", "--")
             else expected
         )
-        actual = td.get("actualTapCount", preview.get("actualTapCount", "--"))
+        actual = td.get("actualRotationCount", preview.get("actualRotationCount", td.get("actualTapCount", preview.get("actualTapCount", "--"))))
         status = td.get("status") or preview.get("status") or "--"
         rows.append('<tr><th>Date / Time</th><td colspan="3">{}</td></tr>'.format(_html_esc(date_str)))
         rows.append(
-            "<tr><th>USP</th><td>{}</td><th>Taps/Min</th><td>{}</td></tr>".format(
-                _html_esc(usp), _html_esc(taps_min)
+            "<tr><th>USP</th><td>{}</td><th>RPM</th><td>{}</td></tr>".format(
+                _html_esc(usp), _html_esc(rpm)
             )
         )
         rows.append(
-            "<tr><th>Drop Height (mm)</th><td>{}</td><th>Status</th><td>{}</td></tr>".format(
-                _html_esc(drop_h), _html_esc(status)
+            "<tr><th>Expected rotations</th><td>{}</td><th>Status</th><td>{}</td></tr>".format(
+                _html_esc(expected_disp), _html_esc(status)
             )
         )
         rows.append(
-            "<tr><th>Expected Tap Count</th><td>{}</td><th>Actual Tap Count</th><td>{}</td></tr>".format(
-                _html_esc(expected_disp), _html_esc(actual)
+            "<tr><th>Actual rotations</th><td>{}</td><th></th><td></td></tr>".format(
+                _html_esc(actual)
             )
         )
     return "".join(rows) if rows else '<tr><td colspan="4">No validation data</td></tr>'
 
 
+
 def _derived_summary_html(derived: Dict[str, Any]) -> str:
+    """Friability summary — never Tap Density volume / density rows."""
     if not isinstance(derived, dict):
         return ""
-    total_drops = derived.get("totalDrops")
-    if total_drops is None:
-        total_drops = derived.get("totalTaps")
-    total_taps_str = str(total_drops) if total_drops is not None else "--"
+    rotations = derived.get("rotationCount")
+    if rotations is None:
+        rotations = derived.get("targetRotations")
+    if rotations is None:
+        rotations = derived.get("totalDrops")
     return (
         '<h3>TEST SUMMARY</h3>'
         '<table class="ident">'
-        '<tr><th>Sample Weight (g)</th><td>{w}</td><th>Total No. of Drops</th><td>{drops}</td></tr>'
-        '<tr><th>Initial Volume (V₀) (ml)</th><td>{v0}</td><th>Diff. of Last Two Volumes (ml)</th><td>{diff}</td></tr>'
+        '<tr><th>Initial Weight (g)</th><td>{w}</td><th>RPM</th><td>{rpm}</td></tr>'
+        '<tr><th>Rotations</th><td>{rot}</td><th>Duration</th><td>{dur}</td></tr>'
         '</table>'
     ).format(
-        w=_html_esc(_format_derived_number(derived.get("sampleWeightG"), 2)),
-        drops=_html_esc(total_taps_str),
-        v0=_html_esc(_format_derived_number(derived.get("initialVolumeMl"), 4)),
-        diff=_html_esc(_format_derived_number(derived.get("diffLastTwoVolumesMl"), 4)),
+        w=_html_esc(_format_derived_number(derived.get("initialWeight"), 3)),
+        rpm=_html_esc(derived.get("rpm") if derived.get("rpm") not in (None, "") else "--"),
+        rot=_html_esc(rotations if rotations not in (None, "") else "--"),
+        dur=_html_esc(derived.get("durationFormatted") or "--"),
     )
 
 
 def _derived_test_result_html(derived: Dict[str, Any]) -> str:
+    """Friability result — never Tap Density Vf / Hausner / compressibility rows."""
     if not isinstance(derived, dict):
         return ""
     return (
         '<h3>TEST RESULT</h3>'
         '<table class="ident">'
-        '<tr><th>Final Volume (Vf) (ml)</th><td>{vf}</td>'
-        '<th>Initial Density (W/V₀) (g/mL)</th><td>{id}</td></tr>'
-        '<tr><th>Tapped Density (W/Vf) (g/mL)</th><td>{td}</td>'
-        '<th>Compressibility Index (%)</th><td>{ci}</td></tr>'
-        '<tr><th>Hausner Ratio (V₀/Vf)</th><td colspan="3">{hr}</td></tr>'
+        '<tr><th>Final Weight (g)</th><td>{fw}</td>'
+        '<th>Weight Loss (g)</th><td>{wl}</td></tr>'
+        '<tr><th>Friability (%)</th><td>{fri}</td>'
+        '<th>Acceptance Limit (%)</th><td>{tol}</td></tr>'
         '</table>'
     ).format(
-        vf=_html_esc(_format_derived_number(derived.get("finalVolumeMl"), 4)),
-        id=_html_esc(_format_derived_number(derived.get("initialDensityGPerMl"), 3)),
-        td=_html_esc(_format_derived_number(derived.get("tappedDensityGPerMl"), 3)),
-        ci=_html_esc(_format_derived_number(derived.get("compressibilityIndexPct"), 2)),
-        hr=_html_esc(_format_derived_number(derived.get("hausnerRatio"), 3)),
+        fw=_html_esc(_format_derived_number(derived.get("finalWeight"), 3)),
+        wl=_html_esc(
+            _format_derived_number(
+                derived.get("weightLoss")
+                if derived.get("weightLoss") is not None
+                else derived.get("weightDifference"),
+                3,
+            )
+        ),
+        fri=_html_esc(_format_derived_number(derived.get("friabilityPercent"), 3)),
+        tol=_html_esc(
+            derived.get("friabilityTolerance")
+            if derived.get("friabilityTolerance") not in (None, "")
+            else "--"
+        ),
     )
 
 

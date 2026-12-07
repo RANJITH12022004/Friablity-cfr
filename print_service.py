@@ -1030,9 +1030,9 @@ def _normalize_validation_runs(td: Dict[str, Any], report_data: Dict[str, Any]) 
 
 
 def _is_friability_validation_run(run: Dict[str, Any]) -> bool:
-    sub = str(run.get("validationSubtype") or "").strip().lower()
-    usp = str(run.get("usp") or "").strip().lower()
-    return sub == "usp" or "friability" in usp
+    # This tree is Friability only. Never fall through to tap-density
+    # Drop Height / Taps/Min labels (legacy distance/load rows in storage).
+    return True
 
 
 def _validation_expected_value(run: Dict[str, Any]):
@@ -1106,10 +1106,14 @@ def _validation_run_detail_pairs(run: Dict[str, Any]) -> list:
 
 
 def _validation_usp_label(run: Dict[str, Any]) -> str:
-    usp = run.get("usp")
+    """Friability uses a single USP procedure — never Tap Density USP 1 / USP 2."""
+    usp = str((run or {}).get("usp") or "").strip()
     if usp:
-        return str(usp)
-    return "USP 2" if run.get("validationSubtype") == "load" else "USP 1"
+        u = usp.upper().replace("  ", " ")
+        if u in ("USP1", "USP 1", "USP2", "USP 2") or "USP 1" in u or "USP 2" in u:
+            return "USP"
+        return usp
+    return "USP"
 
 
 def _validation_expected_display(run: Dict[str, Any]) -> str:

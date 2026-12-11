@@ -1769,6 +1769,16 @@ def _format_report_text(
 
     # Validation reports keep the prior layout.
     thermal = width < 70
+
+    resolved_printer = (
+        _resolve_printed_by(printed_by, report_data if isinstance(report_data, dict) else {})
+        if include_printed_timestamp
+        else None
+    )
+    printer_name, printer_id = _printed_by_fields(resolved_printer) if include_printed_timestamp else ("--", "--")
+    pdate, ptime = _rtc_date_time() if include_printed_timestamp else ("--", "--")
+    printed_date_label = "Exported Date" if str(timestamp_kind or "").strip().lower() == "exported" else "Printed Date"
+    printed_time_label = "Exported Time" if str(timestamp_kind or "").strip().lower() == "exported" else "Printed Time"
     sep = _thermal_sep("=", width) if thermal else ("=" * width)
     sep_dash = _thermal_sep("-", width) if thermal else ("-" * width)
     td = report_data.get("testData") or report_data
@@ -1850,6 +1860,15 @@ def _format_report_text(
                 f"Approved At: {_format_ts_readable(report_data.get('approvedAt'))}",
             ]
         )
+        if include_printed_timestamp:
+            lines.extend(
+                [
+                    f"Printed By: {printer_name}",
+                    f"User ID: {printer_id}",
+                    f"{printed_date_label}: {pdate}",
+                    f"{printed_time_label}: {ptime}",
+                ]
+            )
     else:
         lines.extend(["", "APPROVAL", "", sep_dash, ""])
         _append_two_column_pairs(
@@ -1863,7 +1882,17 @@ def _format_report_text(
                 ("Approved By", _strip_approver_role_label(report_data.get("approvedBy"))),
                 ("Approver ID", report_data.get("approvedByUsername", "--")),
                 ("Approved At", _format_ts_readable(report_data.get("approvedAt"))),
-            ],
+            ]
+            + (
+                [
+                    ("Printed By", printer_name),
+                    ("User ID", printer_id),
+                    (printed_date_label, pdate),
+                    (printed_time_label, ptime),
+                ]
+                if include_printed_timestamp
+                else []
+            ),
             width,
         )
     if thermal:
@@ -1927,11 +1956,8 @@ def format_for_a4_printer(
         include_printed_timestamp=include_printed_timestamp,
         timestamp_kind=timestamp_kind,
     ).rstrip("\n")
-    # Test reports embed Printed/Exported Date-Time in User Details.
-    if rtype != "validation" or not include_printed_timestamp:
-        return text
-    footer = "\n".join(_report_timestamp_footer_lines(timestamp_kind))
-    return text + "\n\n" + footer
+    # Test and validation reports embed Printed By / User ID / Date-Time in the body.
+    return text
 
 
 def _report_timestamp_footer_lines(kind: str = "printed") -> list:
@@ -1961,10 +1987,7 @@ def format_for_thermal_printer(
         include_printed_timestamp=include_printed_timestamp,
         timestamp_kind=timestamp_kind,
     ).rstrip("\n")
-    if rtype != "validation":
-        return text
-    footer = "\n".join(_report_timestamp_footer_lines(timestamp_kind))
-    return text + "\n\n" + footer
+    return text
 
 
 def format_for_export(

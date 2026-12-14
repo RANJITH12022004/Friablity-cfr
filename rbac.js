@@ -76,7 +76,7 @@ var PERMISSION_CARD_CATALOG = [
   { key: 'perm_test_report_approve', label: 'Test report approval', description: 'Approve pending test reports.', accent: 1 },
   { key: 'perm_recipe_manage', label: 'Manage recipes', description: 'Create and edit recipes.', accent: 2 },
   { key: 'perm_recipe_approve', label: 'Recipe approval', description: 'Participate in recipe approval / verification.', accent: 3 },
-  { key: 'perm_profile_admin', label: 'Profile management', description: 'Add, disable, edit, lock, unlock, and change roles for profiles.', accent: 4 },
+  { key: 'perm_profile_admin', label: 'Profile management', description: 'Add, disable, edit, lock, and unlock profiles. Role/profile power is assigned via Profile Powers / Edit Profile.', accent: 4 },
   { key: 'perm_validation_test', label: 'Validation test access', description: 'Run USP validation (25 RPM, 4 min, 100 rotations).', accent: 5 },
   { key: 'perm_validation_report_approve', label: 'Validation report approval', description: 'Approve pending validation reports.', accent: 6 },
   { key: 'perm_datetime', label: 'Edit date and time', description: 'Change system date, time, and RTC.', accent: 7 },

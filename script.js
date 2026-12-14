@@ -2411,16 +2411,17 @@ function updateSettingsVisibility() {
         disableCard.style.display = show ? '' : 'none';
     }
     showIf('.settings-validation', 'validation-test');
+    // Export selection page: dedicated card ids (not settings-datetime/recipes).
     var canExport = u && typeof userCanExportToUsb === 'function' && userCanExportToUsb(u);
     var canAudit = (typeof canViewAuditLog === 'function' && canViewAuditLog()) || rl === 'factory';
     var canReports = (typeof userCanViewReports === 'function' && userCanViewReports(u)) || rl === 'factory';
-    var auditExportCard = document.getElementById('export-audit-trails-card');
-    if (auditExportCard) {
-        auditExportCard.style.display = (canAudit && canExport) ? '' : 'none';
+    var exportReportsCard = document.getElementById('export-reports-card');
+    if (exportReportsCard) {
+        exportReportsCard.style.display = (canReports && canExport) ? '' : 'none';
     }
-    var exportReportsBtn = document.querySelector('#page-export button[onclick*="exportFromSelection(\'reports\')"]');
-    if (exportReportsBtn) {
-        exportReportsBtn.style.display = (canReports && canExport) ? '' : 'none';
+    var exportAuditCard = document.getElementById('export-audit-trails-card');
+    if (exportAuditCard) {
+        exportAuditCard.style.display = (canAudit && canExport) ? '' : 'none';
     }
     var factoryCard = document.querySelector('.settings-factory');
     if (factoryCard) {
@@ -5911,7 +5912,6 @@ function renderMembersView() {
         var canUnlock = typeof canPerformAction === 'function' ? canPerformAction(u, 'user-unlock', 'change') : true;
         var canEnable = typeof canPerformAction === 'function' ? canPerformAction(u, 'user-enable', 'change') : true;
         var canEdit = typeof canEditMembers === 'function' && canEditMembers();
-        var canChangeRole = typeof canPerformAction === 'function' ? canPerformAction(u, 'user-change-role', 'change') : true;
         var canDisable = typeof canPerformAction === 'function' ? canPerformAction(u, 'user-delete', 'delete') : true;
         // Sort by name for a consistent list
         rows.slice().sort(function (a, b) {
@@ -5941,7 +5941,6 @@ function renderMembersView() {
                     '<td><span class="' + roleClass + '">' + displayRoleLabel(role) + '</span></td>' +
                     '<td class="member-actions-cell">' +
                     editBtn +
-                    (canChangeRole ? '<button class="btn-member-action btn-role" onclick="openRoleModal(' + (m.id || 0) + ')">Change Role</button>' : '') +
                     (canDisable ? '<button class="btn-member-action btn-disable" onclick="disableMember(' + (m.id || 0) + ')">Disable</button>' : '') +
                     '</td>';
             } else {
@@ -10751,75 +10750,20 @@ function closeRoleModal() {
 }
 
 function openRoleModal(id) {
-    if (!id) return;
-    var members = Array.isArray(membersCache) ? membersCache : [];
-    var member = members.find(function (m) { return m.id === id; });
-    if (!member) return;
-    currentMemberIdForRoleEdit = id;
-    var titleEl = document.getElementById('role-modal-title');
-    var currentEl = document.getElementById('role-modal-current');
-    if (titleEl) titleEl.textContent = 'Change Profile Power for ' + (member.name || member.username || '');
-    if (currentEl) currentEl.textContent = 'Current: ' + displayRoleLabel(member.role);
-    var sel = document.getElementById('role-modal-user-group');
-    function fillRoleModalGroups(groups) {
-        if (!sel) return;
-        var curId = member.userGroupId != null ? String(member.userGroupId) : '';
-        sel.innerHTML = '<option value="">— Select profile power —</option>';
-        (groups || []).forEach(function (g) {
-            if (!g || String(g.status || 'active').toLowerCase() === 'disabled') return;
-            var opt = document.createElement('option');
-            opt.value = String(g.id);
-            opt.textContent = g.name || ('Group ' + g.id);
-            sel.appendChild(opt);
-        });
-        if (curId) sel.value = curId;
-        else if (member.role) {
-            var match = (groups || []).find(function (g) { return String(g.name || '') === String(member.role || ''); });
-            if (match) sel.value = String(match.id);
-        }
+    // Change Role removed: use Edit Profile / Profile Powers instead.
+    if (typeof showAppModal === 'function') {
+        showAppModal('Change Role is no longer available. Assign profile powers from Edit Profile or Profile Powers.', 'Members');
     }
-    if (_userGroupsCache && _userGroupsCache.length) {
-        fillRoleModalGroups(_userGroupsCache);
-    } else {
-        apiRequest(API_BASE + '/api/data/user-groups?status=active', { method: 'GET' })
-            .then(function (data) {
-                _userGroupsCache = (data && data.groups && Array.isArray(data.groups)) ? data.groups : [];
-                fillRoleModalGroups(_userGroupsCache);
-            })
-            .catch(function () { fillRoleModalGroups([]); });
-    }
-    var overlay = document.getElementById('role-modal-overlay');
-    if (overlay) overlay.style.display = 'flex';
 }
 
 function confirmRoleChange(newRole) {
-    if (!currentMemberIdForRoleEdit) return;
-    if (typeof canPerformAction === 'function' && typeof getCurrentRole === 'function') {
-        var role = getCurrentRole();
-        if (!canPerformAction(role, 'user-change-role', 'change')) {
-            showAppModal('You do not have permission to change user roles.', 'Permission');
-            closeRoleModal();
-            return;
-        }
-    }
-    var id = currentMemberIdForRoleEdit;
-    apiRequest(API_BASE + '/api/data/members/' + id, {
-        method: 'GET'
-    }).then(function (data) {
-        var member = data && data.member ? data.member : null;
-        if (!member) throw new Error('Member not found');
-        member.role = newRole;
-        return apiRequest(API_BASE + '/api/data/members/' + id, {
-            method: 'PUT',
-            body: JSON.stringify(member)
-        });
-    }).then(function () {
-        closeRoleModal();
-        loadMembersAndRender();
-    }).catch(function (err) {
-        console.error('Failed to update member role', err);
-        showAppModal('Failed to update role: ' + (err && err.message ? err.message : 'Unknown error'), 'Members');
-    });
+    // Change Role removed — no-op.
+    if (typeof closeRoleModal === 'function') closeRoleModal();
+}
+
+function confirmRoleChangeFromGroup() {
+    // Change Role removed — no-op.
+    if (typeof closeRoleModal === 'function') closeRoleModal();
 }
 
 function disableMember(id) {
